@@ -57,9 +57,11 @@ struct PopoverView: View {
     var maxContentHeight: CGFloat = 720
     var onHeightChange: ((CGFloat) -> Void)? = nil
     var onRequestHide: ((PopoverDismissReason) -> Void)? = nil
+    var onTargetRectsChange: (([String: CGRect]) -> Void)? = nil
 
     @State private var checkProgress: CGFloat = 1
     @State private var cardsNaturalHeight: CGFloat = 520
+    @State private var pillFrame: CGRect = CGRect(x: 96, y: 13, width: 120, height: 24)
     @Namespace private var chartNS
 
     init(
@@ -67,13 +69,15 @@ struct PopoverView: View {
         uiState: PopoverUIState? = nil,
         maxContentHeight: CGFloat = 720,
         onHeightChange: ((CGFloat) -> Void)? = nil,
-        onRequestHide: ((PopoverDismissReason) -> Void)? = nil
+        onRequestHide: ((PopoverDismissReason) -> Void)? = nil,
+        onTargetRectsChange: (([String: CGRect]) -> Void)? = nil
     ) {
         self.store = store
         self._uiState = ObservedObject(wrappedValue: uiState ?? PopoverUIState())
         self.maxContentHeight = maxContentHeight
         self.onHeightChange = onHeightChange
         self.onRequestHide = onRequestHide
+        self.onTargetRectsChange = onTargetRectsChange
     }
 
     private var p: YosemitePalette { YosemitePalette.forScheme(colorScheme) }
@@ -97,7 +101,6 @@ struct PopoverView: View {
         ZStack(alignment: .topLeading) {
             VStack(spacing: 10) {
                 headerBar
-                    .zIndex(60)
 
                 if needsScroll {
                     ScrollView(.vertical, showsIndicators: true) {
@@ -124,18 +127,43 @@ struct PopoverView: View {
             .padding(.top, 12)
             .padding(.bottom, 12)
             .frame(width: 404)
+            .zIndex(0)
 
-            // Full-panel transparent click interceptor when dropdown is open (no dark scrim, zero bleed clicks).
+            // Full-panel transparent click interceptor above base content, strictly below dropdown.
             if uiState.isPinMenuOpen {
-                Color.clear
+                Color.black.opacity(0.001)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         withAnimation(reduceMotion ? .easeOut(duration: 0.01) : .easeOut(duration: 0.11)) {
                             uiState.isPinMenuOpen = false
                         }
                     }
+                    .e2eTarget("dropdown.backdrop")
                     .zIndex(40)
+
+                pinMenuDropdown
+                    .padding(.leading, max(12, min(404 - 218 - 12, pillFrame.minX)))
+                    .padding(.top, max(38, pillFrame.maxY + 5))
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .asymmetric(
+                                insertion: .scale(scale: 0.98, anchor: .topLeading).combined(with: .opacity),
+                                removal: .opacity
+                            )
+                    )
+                    .zIndex(80)
             }
+        }
+        .coordinateSpace(name: "popoverRoot")
+        .onPreferenceChange(PillFramePreferenceKey.self) { rect in
+            if rect.width > 10 {
+                pillFrame = rect
+            }
+        }
+        .onPreferenceChange(E2ETargetRectsKey.self) { rects in
+            onTargetRectsChange?(rects)
         }
         .frame(width: 404)
         .background(
@@ -217,7 +245,7 @@ struct PopoverView: View {
                 .tracking(-0.25)
                 .foregroundStyle(p.ink)
 
-            // Display mode switcher pill anchored cleanly with its dropdown
+            // Display mode switcher pill; its dropdown is rendered as a top-level ZStack sibling so hit-testing is never clipped or covered.
             Button {
                 withAnimation(
                     reduceMotion
@@ -250,21 +278,15 @@ struct PopoverView: View {
                 )
             }
             .buttonStyle(.plain)
-            .overlay(alignment: .topLeading) {
-                if uiState.isPinMenuOpen {
-                    pinMenuDropdown
-                        .padding(.top, 29)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .asymmetric(
-                                    insertion: .scale(scale: 0.98, anchor: .topLeading).combined(with: .opacity),
-                                    removal: .opacity
-                                )
-                        )
-                        .zIndex(70)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: PillFramePreferenceKey.self,
+                        value: geo.frame(in: .named("popoverRoot"))
+                    )
                 }
-            }
+            )
+            .e2eTarget("header.mode_pill")
 
             Spacer(minLength: 4)
 
@@ -327,6 +349,7 @@ struct PopoverView: View {
         }
         .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
         .disabled(store.refreshState == .loading)
+        .e2eTarget("header.refresh")
         .help("立即刷新")
     }
 
@@ -388,6 +411,12 @@ struct PopoverView: View {
 
     private func pinOptionRow(title: String, trailing: String?, mode: String) -> some View {
         let selected = store.payload.displayMode == mode
+        let targetId: String = {
+            if mode == "auto" { return "dropdown.auto" }
+            if mode == "icon_only" { return "dropdown.icon_only" }
+            if mode.hasPrefix("pin:") { return "dropdown.pin.\(mode.dropFirst(4))" }
+            return "dropdown.\(mode)"
+        }()
         return Button {
             withAnimation(reduceMotion ? .easeOut(duration: 0.01) : .easeOut(duration: 0.11)) {
                 uiState.selectDisplayMode(mode, store: store)
@@ -420,6 +449,7 @@ struct PopoverView: View {
             )
         }
         .buttonStyle(HoverRowButtonStyle(hoverColor: p.glide, cornerRadius: 8))
+        .e2eTarget(targetId)
     }
 
     // MARK: - Card 1: Subscription Quotas
@@ -503,6 +533,7 @@ struct PopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90, reduceMotion: reduceMotion))
+                .e2eTarget("quota.pin.\(q.id)")
                 .help(isPinned ? "取消常驻菜单栏" : "常驻到菜单栏")
 
                 // Separate sibling expand area (name + bars)
@@ -563,6 +594,7 @@ struct PopoverView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .e2eTarget("quota.expand.\(q.id)")
 
                 // Separate sibling relogin button (never nested inside row expand tap)
                 if q.status == "auth_required" && q.reloginSupported {
@@ -585,6 +617,7 @@ struct PopoverView: View {
                             )
                     }
                     .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+                    .e2eTarget("quota.relogin.\(q.id)")
                     .padding(.leading, 6)
                 }
             }
@@ -757,61 +790,65 @@ struct PopoverView: View {
         let modelPcts = Formatters.roundedPercentages(a.models.map { $0.sharePercent })
 
         return VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(p.agentColor(a.id))
-                        .frame(width: 6, height: 6)
-                        .opacity(hasData ? 1 : 0.40)
-                    Text(a.name)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(hasData ? p.ink : p.subtle)
-                        .lineLimit(1)
-                    if canExpand {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(p.subtle)
-                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                    }
-                }
-                .frame(width: 96, alignment: .leading)
-
-                Text(hasData ? Formatters.tokens(a.totalTokens) : "—")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(hasData ? p.ink : p.subtle.opacity(0.65))
-                    .frame(width: 48, alignment: .trailing)
-
-                Text(hasData ? "\(a.sessions)" : "—")
-                    .font(.system(size: 11))
-                    .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
-                    .frame(width: 30, alignment: .trailing)
-
-                Text(hasData ? paceText : "—")
-                    .font(.system(size: 11, weight: paceHigh ? .semibold : .regular))
-                    .foregroundStyle(paceHigh ? p.amber : (hasData ? p.muted : p.subtle.opacity(0.65)))
-                    .frame(width: 38, alignment: .trailing)
-
-                Text(hasData ? "\(Int(a.cacheHitPercent.rounded()))%" : "—")
-                    .font(.system(size: 11))
-                    .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
-                    .frame(width: 36, alignment: .trailing)
-
-                Text(hasData ? Formatters.shortIO(input: a.inputTokens, output: a.outputTokens) : "—")
-                    .font(.system(size: 10))
-                    .foregroundStyle(hasData ? p.subtle : p.subtle.opacity(0.65))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .lineLimit(1)
-            }
-            .monospacedDigit()
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5.5)
-            .contentShape(Rectangle())
-            .onTapGesture {
+            Button {
                 guard canExpand else { return }
                 withAnimation(drawerAnimation) {
                     uiState.toggleAgentExpand(a.id, hasModels: canExpand)
                 }
+            } label: {
+                HStack(spacing: 5) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(p.agentColor(a.id))
+                            .frame(width: 6, height: 6)
+                            .opacity(hasData ? 1 : 0.40)
+                        Text(a.name)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(hasData ? p.ink : p.subtle)
+                            .lineLimit(1)
+                        if canExpand {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(p.subtle)
+                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        }
+                    }
+                    .frame(width: 96, alignment: .leading)
+
+                    Text(hasData ? Formatters.tokens(a.totalTokens) : "—")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hasData ? p.ink : p.subtle.opacity(0.65))
+                        .frame(width: 48, alignment: .trailing)
+
+                    Text(hasData ? "\(a.sessions)" : "—")
+                        .font(.system(size: 11))
+                        .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
+                        .frame(width: 30, alignment: .trailing)
+
+                    Text(hasData ? paceText : "—")
+                        .font(.system(size: 11, weight: paceHigh ? .semibold : .regular))
+                        .foregroundStyle(paceHigh ? p.amber : (hasData ? p.muted : p.subtle.opacity(0.65)))
+                        .frame(width: 38, alignment: .trailing)
+
+                    Text(hasData ? "\(Int(a.cacheHitPercent.rounded()))%" : "—")
+                        .font(.system(size: 11))
+                        .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
+                        .frame(width: 36, alignment: .trailing)
+
+                    Text(hasData ? Formatters.shortIO(input: a.inputTokens, output: a.outputTokens) : "—")
+                        .font(.system(size: 10))
+                        .foregroundStyle(hasData ? p.subtle : p.subtle.opacity(0.65))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .lineLimit(1)
+                }
+                .monospacedDigit()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5.5)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(!canExpand)
+            .e2eTarget("agent.expand.\(a.id)")
 
             if isExpanded {
                 VStack(spacing: 4) {
@@ -946,6 +983,7 @@ struct PopoverView: View {
                                 }
                             }
                         )
+                        .e2eTarget("trend.bar.\(idx)")
                     }
                 }
                 .contentShape(Rectangle())
@@ -1056,6 +1094,36 @@ private struct CardsHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         let next = nextValue()
         if next > 0 { value = next }
+    }
+}
+
+private struct PillFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 0 { value = next }
+    }
+}
+
+private struct E2ETargetRectsKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        for (k, v) in nextValue() {
+            value[k] = v
+        }
+    }
+}
+
+extension View {
+    func e2eTarget(_ id: String) -> some View {
+        background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: E2ETargetRectsKey.self,
+                    value: [id: geo.frame(in: .named("popoverRoot"))]
+                )
+            }
+        )
     }
 }
 

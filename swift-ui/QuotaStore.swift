@@ -10,6 +10,8 @@ final class QuotaStore: ObservableObject {
 
     var onUpdate: (() -> Void)?
     var onManualActivity: (() -> Void)?
+    var onReloginIntercept: ((String) -> Void)? = nil
+    var coreRunnerOverride: (([String]) -> Data?)? = nil
 
     private let persistSettings: Bool
     private var isCollecting = false
@@ -108,9 +110,10 @@ final class QuotaStore: ObservableObject {
         refreshState = .loading
 
         let coreURL = Self.resolveCoreBinaryURL()
+        let runner = self.coreRunnerOverride
 
         Task.detached(priority: .utility) { [weak self] in
-            let data = Self.runCoreProcess(binaryURL: coreURL, args: [])
+            let data = runner != nil ? runner!([]) : Self.runCoreProcess(binaryURL: coreURL, args: [])
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
                 self.isCollecting = false
@@ -139,8 +142,10 @@ final class QuotaStore: ObservableObject {
     func refreshLocalStatsFast() {
         guard !isCollecting else { return }
         let coreURL = Self.resolveCoreBinaryURL()
+        let runner = self.coreRunnerOverride
         Task.detached(priority: .utility) { [weak self] in
-            guard let data = Self.runCoreProcess(binaryURL: coreURL, args: ["--stats-only"]) else {
+            let args = ["--stats-only"]
+            guard let data = (runner != nil ? runner!(args) : Self.runCoreProcess(binaryURL: coreURL, args: args)) else {
                 return
             }
             let decoder = JSONDecoder()
@@ -185,6 +190,10 @@ final class QuotaStore: ObservableObject {
     }
 
     func triggerRelogin(id: String) {
+        if let intercept = onReloginIntercept {
+            intercept(id)
+            return
+        }
         let prefix = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; "
         let cmd: String
         switch id {

@@ -6,6 +6,10 @@ final class NonActivatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 enum PopoverDismissReason {
     case normal
     case relogin
@@ -19,7 +23,7 @@ final class StatusBarController: NSObject {
     private let uiState: PopoverUIState
     private let statusItem: NSStatusItem
     private let panel: NonActivatingPanel
-    private let hostingView: NSHostingView<PopoverView>
+    private let hostingView: FirstMouseHostingView<PopoverView>
     private let normalIcon: NSImage
     private let alertIcon: NSImage
     private let contextMenu = NSMenu()
@@ -47,7 +51,7 @@ final class StatusBarController: NSObject {
         )
 
         let placeholder = PopoverView(store: store, uiState: uiState)
-        self.hostingView = NSHostingView(rootView: placeholder)
+        self.hostingView = FirstMouseHostingView(rootView: placeholder)
 
         super.init()
 
@@ -193,6 +197,7 @@ final class StatusBarController: NSObject {
         }
 
         panel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: targetH), display: true)
+        panel.ignoresMouseEvents = false
         if !isVisible {
             panel.alphaValue = 0
         }
@@ -221,11 +226,13 @@ final class StatusBarController: NSObject {
         let finalize: () -> Void = { [weak self] in
             guard let self = self, self.visibilityGeneration == gen else { return }
             self.panel.orderOut(nil)
+            self.panel.ignoresMouseEvents = false
             if reason == .normal {
                 self.updater.installStagedUpdateIfReady()
             }
         }
 
+        panel.ignoresMouseEvents = true
         if reason == .relogin || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.alphaValue = 0
             finalize()
@@ -273,12 +280,13 @@ final class StatusBarController: NSObject {
 
     private func installMonitors() {
         removeMonitors()
+        let activeGen = visibilityGeneration
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
-                guard let self = self, self.isVisible else { return }
-                let mouseLoc = NSEvent.mouseLocation
-                if let btnWin = self.statusItem.button?.window {
-                    let btnRect = btnWin.convertToScreen(self.statusItem.button?.bounds ?? .zero)
+                guard let self = self, self.isVisible, self.visibilityGeneration == activeGen else { return }
+                if let btn = self.statusItem.button, let btnWin = btn.window {
+                    let btnRect = btnWin.convertToScreen(btn.convert(btn.bounds, to: nil))
                     if btnRect.contains(mouseLoc) {
                         return
                     }

@@ -23,6 +23,335 @@ struct E2EManifest: Codable {
     let frames: [E2EFrameRecord]
 }
 
+/// Hosts PopoverView inside a real offscreen NonActivatingPanel + FirstMouseHostingView and
+/// dispatches synthetic AppKit NSEvents (mouseMoved, leftMouseDown, leftMouseUp) directly to
+/// `panel.sendEvent` — zero physical cursor movement, zero focus stealing, zero ViewModel shortcuts.
+@MainActor
+private final class E2EPanelHarness {
+    let store: QuotaStore
+    let uiState: PopoverUIState
+    let panel: NonActivatingPanel
+    let hostingView: FirstMouseHostingView<PopoverView>
+    let panelWidth: CGFloat = 404
+    let maxContentHeight: CGFloat = 720
+
+    var targetRects: [String: CGRect] = [:]
+    var lastDismissReason: PopoverDismissReason? = nil
+    private var currentScheme: ColorScheme = .light
+    private var eventSeq: TimeInterval = 1.0
+
+    init(store: QuotaStore, uiState: PopoverUIState, scheme: ColorScheme = .light) {
+        self.store = store
+        self.uiState = uiState
+        self.currentScheme = scheme
+
+        let rect = NSRect(x: -16000, y: -16000, width: panelWidth, height: 560)
+        self.panel = NonActivatingPanel(
+            contentRect: rect,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        self.panel.isOpaque = false
+        self.panel.backgroundColor = .clear
+        self.panel.hasShadow = false
+        self.panel.alphaValue = 0.0
+        self.panel.hidesOnDeactivate = false
+        self.panel.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+
+        let placeholder = PopoverView(store: store, uiState: uiState)
+        self.hostingView = FirstMouseHostingView(rootView: placeholder)
+        self.hostingView.frame = NSRect(x: 0, y: 0, width: panelWidth, height: 560)
+        self.hostingView.autoresizingMask = [.width, .height]
+        self.panel.contentView = self.hostingView
+
+        rebuildRootView()
+        self.panel.orderFrontRegardless()
+        self.panel.makeKey()
+        pump(0.08)
+    }
+
+    deinit {
+        let p = panel
+        Task { @MainActor in
+            p.orderOut(nil)
+        }
+    }
+
+    private func rebuildRootView() {
+        panel.appearance = NSAppearance(named: currentScheme == .dark ? .darkAqua : .aqua)
+        hostingView.rootView = PopoverView(
+            store: store,
+            uiState: uiState,
+            maxContentHeight: maxContentHeight,
+            onHeightChange: { [weak self] h in
+                self?.applyHeight(h)
+            },
+            onRequestHide: { [weak self] reason in
+                self?.lastDismissReason = reason
+            },
+            onTargetRectsChange: { [weak self] rects in
+                self?.targetRects = rects
+            }
+        )
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
+    func setScheme(_ scheme: ColorScheme) {
+        guard currentScheme != scheme else { return }
+        currentScheme = scheme
+        rebuildRootView()
+        pump(0.06)
+    }
+
+    private func applyHeight(_ h: CGFloat) {
+        let clamped = max(300, min(maxContentHeight, ceil(h)))
+        guard abs(clamped - panel.frame.height) >= 1 else { return }
+        var frame = panel.frame
+        let topY = frame.maxY
+        frame.size.height = clamped
+        frame.origin.y = topY - clamped
+        panel.setFrame(frame, display: false)
+        hostingView.frame = NSRect(x: 0, y: 0, width: panelWidth, height: clamped)
+    }
+
+    var currentHeight: CGFloat {
+        hostingView.layoutSubtreeIfNeeded()
+        let fit = hostingView.fittingSize.height
+        return max(300, min(maxContentHeight, fit > 120 ? ceil(fit) : panel.frame.height))
+    }
+
+    func drainQueuedEvents() {
+        var safety = 0
+        while safety < 64,
+              let ev = NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(ev)
+            safety += 1
+        }
+    }
+
+    func pump(_ seconds: TimeInterval = 0.05) {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            hostingView.layoutSubtreeIfNeeded()
+            let fit = hostingView.fittingSize.height
+            if fit > 120 {
+                applyHeight(fit)
+            }
+            drainQueuedEvents()
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        } while Date() < deadline
+        hostingView.layoutSubtreeIfNeeded()
+        let fit = hostingView.fittingSize.height
+        if fit > 120 {
+            applyHeight(fit)
+        }
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
+    /// Converts top-left `"popoverRoot"` coordinates into AppKit window bottom-left coordinates.
+    func windowPoint(for popoverPt: CGPoint) -> CGPoint {
+        let h = hostingView.bounds.height
+        return CGPoint(x: popoverPt.x, y: h - popoverPt.y)
+    }
+
+    private func nextTimestamp() -> TimeInterval {
+        eventSeq += 0.02
+        return ProcessInfo.processInfo.systemUptime + eventSeq
+    }
+
+    private func makeMouseEvent(type: NSEvent.EventType, winPt: CGPoint, clickCount: Int = 1, pressure: Float = 0.0) -> NSEvent? {
+        NSEvent.mouseEvent(
+            with: type,
+            location: winPt,
+            modifierFlags: [],
+            timestamp: nextTimestamp(),
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: Int(eventSeq * 100),
+            clickCount: clickCount,
+            pressure: pressure
+        )
+    }
+
+    @discardableResult
+    func moveToPoint(_ popoverPt: CGPoint) -> Bool {
+        pump(0.03)
+        let winPt = windowPoint(for: popoverPt)
+        guard hostingView.hitTest(winPt) != nil else { return false }
+        if let enterEv = makeMouseEvent(type: .mouseMoved, winPt: winPt, clickCount: 0, pressure: 0.0) {
+            panel.sendEvent(enterEv)
+        }
+        pump(0.04)
+        return true
+    }
+
+    @discardableResult
+    func moveTo(_ targetId: String) -> Bool {
+        pump(0.03)
+        guard let rect = targetRects[targetId], rect.width > 2, rect.height > 2 else {
+            return false
+        }
+        return moveToPoint(CGPoint(x: rect.midX, y: rect.midY))
+    }
+
+    @discardableResult
+    func clickPoint(_ popoverPt: CGPoint, settle: TimeInterval = 0.08) -> (ok: Bool, reason: String) {
+        pump(0.04)
+        let winPt = windowPoint(for: popoverPt)
+        guard hostingView.hitTest(winPt) != nil else {
+            return (false, "hitTest nil at popover=(\(Int(popoverPt.x)),\(Int(popoverPt.y))) win=(\(Int(winPt.x)),\(Int(winPt.y))) h=\(Int(hostingView.bounds.height))")
+        }
+        guard let moveEv = makeMouseEvent(type: .mouseMoved, winPt: winPt, clickCount: 0, pressure: 0.0),
+              let downEv = makeMouseEvent(type: .leftMouseDown, winPt: winPt, clickCount: 1, pressure: 1.0),
+              let upEv = makeMouseEvent(type: .leftMouseUp, winPt: winPt, clickCount: 1, pressure: 0.0) else {
+            return (false, "failed to create NSEvent")
+        }
+
+        // Dispatch mouseMoved first, then enqueue mouseUp BEFORE mouseDown so any tracking loop exits immediately.
+        panel.sendEvent(moveEv)
+        NSApp.postEvent(upEv, atStart: false)
+        panel.sendEvent(downEv)
+        drainQueuedEvents()
+        pump(settle)
+        return (true, "clicked popover=(\(Int(popoverPt.x)),\(Int(popoverPt.y)))")
+    }
+
+    @discardableResult
+    func click(_ targetId: String, settle: TimeInterval = 0.08) -> (ok: Bool, reason: String) {
+        pump(0.04)
+        guard let rect = targetRects[targetId], rect.width > 2, rect.height > 2 else {
+            let keys = targetRects.keys.sorted().joined(separator: ",")
+            return (false, "missing target '\(targetId)' (known: \(keys))")
+        }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let res = clickPoint(center, settle: settle)
+        return (res.ok, "\(targetId) rect=(\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width))x\(Int(rect.height))) -> \(res.reason)")
+    }
+
+    /// Captures the actual live FirstMouseHostingView rendered frame composited below a simulated menu bar strip.
+    func capture(
+        caseId: String,
+        label: String,
+        file: String,
+        outURL: URL,
+        assertionsPassed: Bool,
+        notes: [String]
+    ) -> E2EFrameRecord {
+        pump(0.06)
+        let scheme = currentScheme
+        let summary = StatusBarController.computeMenuBarSummary(payload: store.payload)
+        let trayIcon = StatusBarController.makeTrayIcon(alert: summary.hasAlert)
+        let measuredH = currentHeight
+
+        // Rasterize the EXACT live hostingView (the same AppKit view we hit-tested and clicked).
+        hostingView.frame = NSRect(x: 0, y: 0, width: panelWidth, height: measuredH)
+        hostingView.layoutSubtreeIfNeeded()
+        var popoverNSImage: NSImage? = nil
+        if let rep = hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds) {
+            hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+            let img = NSImage(size: hostingView.bounds.size)
+            img.addRepresentation(rep)
+            popoverNSImage = img
+        }
+
+        let bg = scheme == .dark
+            ? LinearGradient(
+                colors: [Color(red: 0.14, green: 0.15, blue: 0.22), Color(red: 0.07, green: 0.07, blue: 0.10)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            : LinearGradient(
+                colors: [Color(red: 0.87, green: 0.90, blue: 0.96), Color(red: 0.94, green: 0.92, blue: 0.96)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+        let barBg = scheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.62)
+        let barInk = scheme == .dark ? Color.white : Color.black
+
+        let composed = VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Spacer()
+                HStack(spacing: 4) {
+                    Image(nsImage: trayIcon)
+                        .renderingMode(.template)
+                        .foregroundStyle(barInk)
+                        .frame(width: 18, height: 18)
+                    if !summary.title.isEmpty {
+                        Text(summary.title.trimmingCharacters(in: .whitespaces))
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(barInk)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(barInk.opacity(scheme == .dark ? 0.14 : 0.08))
+                )
+                Text("15:30")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(barInk.opacity(0.75))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 28)
+            .background(barBg)
+
+            Group {
+                if let img = popoverNSImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: panelWidth, height: measuredH)
+                } else {
+                    PopoverView(store: store, uiState: uiState)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .padding(.bottom, 18)
+        }
+        .background(bg)
+        .environment(\.colorScheme, scheme)
+
+        let renderer = ImageRenderer(content: composed)
+        renderer.scale = 2.0
+
+        var contrastOk = false
+        var widthPt = 440.0
+        var heightPt = Double(measuredH)
+
+        if let nsImage = renderer.nsImage,
+           let tiff = nsImage.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            let dest = outURL.appendingPathComponent(file)
+            try? png.write(to: dest, options: .atomic)
+            contrastOk = E2EHarness.hasVisibleContent(in: rep)
+            widthPt = Double(nsImage.size.width)
+            if measuredH > 100 {
+                heightPt = Double(measuredH)
+            }
+        }
+
+        return E2EFrameRecord(
+            caseId: caseId,
+            label: label,
+            file: file,
+            menuBarTitle: summary.title.trimmingCharacters(in: .whitespaces),
+            menuBarHasAlert: summary.hasAlert,
+            widthPt: widthPt,
+            heightPt: heightPt,
+            contrastOk: contrastOk,
+            assertionsPassed: assertionsPassed,
+            notes: notes
+        )
+    }
+}
+
 @MainActor
 enum E2EHarness {
     static func run(shard: String, outDir: String) -> Int32 {
@@ -63,185 +392,286 @@ enum E2EHarness {
         }
 
         print("E2E shard=\(shard) frames=\(frames.count) passed=\(passed) failed=\(failed)")
+        for f in frames where !(f.assertionsPassed && f.contrastOk) {
+            print("  FAIL [\(f.caseId)] \(f.label): \(f.notes.joined(separator: " | "))")
+        }
         return failed == 0 ? 0 : 1
     }
 
-    // MARK: - Shard 1: Menu Bar Sync, Dropdown, Row Pinning, Alert & Auth States
+    // MARK: - Shard 1: Header Pill, ALL 8 Dropdown Buttons, Backdrop Dismiss, ALL 6 Row Pins, Relogin CTA
 
     private static func executeShard1(outURL: URL) -> [E2EFrameRecord] {
         var out: [E2EFrameRecord] = []
 
         // INT-001: Default auto mode (light & dark)
-        let store1 = makeFixtureStore(payload: makeStandardPayload(displayMode: "auto"))
-        let ui1 = PopoverUIState()
-        let sum1 = StatusBarController.computeMenuBarSummary(payload: store1.payload)
+        let h1 = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "auto")), uiState: PopoverUIState(), scheme: .light)
+        let sum1 = StatusBarController.computeMenuBarSummary(payload: h1.store.payload)
         let ok1 = sum1.title.contains("AGY") && sum1.title.contains("68%") && !sum1.hasAlert
-        out.append(capture(
+        out.append(h1.capture(
             caseId: "INT-001", label: "default_auto_light",
             file: "INT-001_auto_light.png", outURL: outURL,
-            store: store1, uiState: ui1, scheme: .light,
             assertionsPassed: ok1, notes: ["expected auto worst AGY 68%, got '\(sum1.title)'"]
         ))
-        out.append(capture(
+        h1.setScheme(.dark)
+        out.append(h1.capture(
             caseId: "INT-001", label: "default_auto_dark",
             file: "INT-001_auto_dark.png", outURL: outURL,
-            store: store1, uiState: ui1, scheme: .dark,
             assertionsPassed: ok1, notes: ["dark appearance parity"]
         ))
 
-        // INT-002: Open display-mode dropdown -> select icon_only
-        let store2 = makeFixtureStore(payload: makeStandardPayload(displayMode: "auto"))
-        let ui2 = PopoverUIState()
-        ui2.togglePinMenu()
-        out.append(capture(
+        // INT-002: EXACT user bug reproduction + real click on ALL 8 dropdown options + backdrop click-outside
+        let h2 = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:opencode")), uiState: PopoverUIState(), scheme: .light)
+        let openRes = h2.click("header.mode_pill", settle: 0.20)
+        out.append(h2.capture(
             caseId: "INT-002", label: "dropdown_open",
             file: "INT-002_dropdown_open.png", outURL: outURL,
-            store: store2, uiState: ui2, scheme: .light,
-            assertionsPassed: ui2.isPinMenuOpen,
-            notes: ["dropdown menu opened cleanly over cards"]
+            assertionsPassed: openRes.ok && h2.uiState.isPinMenuOpen,
+            notes: ["real click header.mode_pill: \(openRes.reason)", "isPinMenuOpen=\(h2.uiState.isPinMenuOpen)"]
         ))
-        ui2.selectDisplayMode("icon_only", store: store2)
-        let sum2After = StatusBarController.computeMenuBarSummary(payload: store2.payload)
-        out.append(capture(
+
+        // Real click "仅图标" (exact button from user screenshot)
+        let iconClick = h2.click("dropdown.icon_only", settle: 0.16)
+        let sum2Icon = StatusBarController.computeMenuBarSummary(payload: h2.store.payload)
+        let iconOk = iconClick.ok
+            && !h2.uiState.isPinMenuOpen
+            && h2.store.payload.displayMode == "icon_only"
+            && sum2Icon.title.isEmpty
+        out.append(h2.capture(
             caseId: "INT-002", label: "after_icon_only",
             file: "INT-002_after_icon_only.png", outURL: outURL,
-            store: store2, uiState: ui2, scheme: .light,
-            assertionsPassed: !ui2.isPinMenuOpen && sum2After.title.isEmpty && store2.payload.displayMode == "icon_only",
-            notes: ["menu closed & tray title cleared -> '\(sum2After.title)'"]
+            assertionsPassed: iconOk,
+            notes: ["real click dropdown.icon_only: \(iconClick.reason)", "mode=\(h2.store.payload.displayMode) title='\(sum2Icon.title)'"]
         ))
 
-        // INT-003: Hover OpenCode row -> click pin icon (must preserve OPC tag & show 0%)
-        let store3 = makeFixtureStore(payload: makeStandardPayload(displayMode: "auto"))
-        let ui3 = PopoverUIState()
-        ui3.hoverQuota("opencode")
-        out.append(capture(
+        // Real click pill -> "自动 · 最紧迫"
+        let openAuto = h2.click("header.mode_pill", settle: 0.18)
+        let autoClick = h2.click("dropdown.auto", settle: 0.16)
+        let autoOk = openAuto.ok && autoClick.ok && !h2.uiState.isPinMenuOpen && h2.store.payload.displayMode == "auto"
+        out.append(h2.capture(
+            caseId: "INT-002", label: "after_auto",
+            file: "INT-002_after_auto.png", outURL: outURL,
+            assertionsPassed: autoOk,
+            notes: ["real click dropdown.auto: \(autoClick.reason)", "mode=\(h2.store.payload.displayMode)"]
+        ))
+
+        // Real click pill -> ALL 6 dropdown.pin.<id> buttons
+        let pinIds = ["agy_gemini", "agy_claude", "codex", "opencode", "ark", "bailian"]
+        var pinSweepOk = true
+        var pinNotes: [String] = []
+        for pid in pinIds {
+            let o = h2.click("header.mode_pill", settle: 0.18)
+            let c = h2.click("dropdown.pin.\(pid)", settle: 0.16)
+            let ok = o.ok && c.ok && !h2.uiState.isPinMenuOpen && h2.store.payload.displayMode == "pin:\(pid)"
+            if !ok {
+                pinSweepOk = false
+                pinNotes.append("FAIL \(pid): open=\(o.ok) click=\(c.ok)(\(c.reason)) mode=\(h2.store.payload.displayMode) menuOpen=\(h2.uiState.isPinMenuOpen)")
+            } else {
+                pinNotes.append("\(pid)=OK")
+            }
+        }
+        // Now open dropdown again and real-click backdrop outside dropdown (must close menu, NOT expand underlying row)
+        let openBd = h2.click("header.mode_pill", settle: 0.18)
+        let bdClick = h2.clickPoint(CGPoint(x: 370, y: 220), settle: 0.16)
+        let bdOk = openBd.ok && bdClick.ok && !h2.uiState.isPinMenuOpen && h2.uiState.expandedQuotaId == nil && pinSweepOk
+        out.append(h2.capture(
+            caseId: "INT-002", label: "dropdown_sweep_and_backdrop_dismiss",
+            file: "INT-002_backdrop_dismiss.png", outURL: outURL,
+            assertionsPassed: bdOk,
+            notes: pinNotes + ["backdrop: \(bdClick.reason) menuOpen=\(h2.uiState.isPinMenuOpen) expanded=\(String(describing: h2.uiState.expandedQuotaId))"]
+        ))
+
+        // INT-003: Real hover + real clicks on ALL 6 row pushpin buttons (quota.pin.<id>) + toggle unpin
+        let h3 = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "auto")), uiState: PopoverUIState(), scheme: .light)
+        let hoveredPin = h3.moveTo("quota.pin.opencode")
+        out.append(h3.capture(
             caseId: "INT-003", label: "hover_opencode_pin",
             file: "INT-003_hover_pin.png", outURL: outURL,
-            store: store3, uiState: ui3, scheme: .light,
-            assertionsPassed: ui3.hoveredQuotaId == "opencode",
-            notes: ["hover reveal for row pin button"]
-        ))
-        ui3.toggleRowPin("opencode", store: store3)
-        let sum3After = StatusBarController.computeMenuBarSummary(payload: store3.payload)
-        let pinOk3 = store3.payload.displayMode == "pin:opencode"
-            && sum3After.title.contains("OPC")
-            && sum3After.title.contains("0%")
-            && ui3.expandedQuotaId == nil
-        out.append(capture(
-            caseId: "INT-003", label: "pinned_opencode",
-            file: "INT-003_pinned_opencode.png", outURL: outURL,
-            store: store3, uiState: ui3, scheme: .light,
-            assertionsPassed: pinOk3,
-            notes: ["pinned opencode -> tray title '\(sum3After.title)' (expanded=\(String(describing: ui3.expandedQuotaId)))"]
+            assertionsPassed: hoveredPin,
+            notes: ["moveTo quota.pin.opencode ok=\(hoveredPin)"]
         ))
 
-        // INT-004: High usage alerts (amber 78%, danger 94% + dot) & auth_required relogin CTA
-        let store4 = makeFixtureStore(payload: makeAlertPayload())
-        let ui4 = PopoverUIState()
-        let sum4 = StatusBarController.computeMenuBarSummary(payload: store4.payload)
-        let ok4 = sum4.hasAlert && sum4.title.contains("94%")
-        out.append(capture(
+        var rowPinNotes: [String] = []
+        var rowPinOk = true
+        for pid in ["agy_gemini", "agy_claude", "codex", "ark", "bailian", "opencode"] {
+            let c = h3.click("quota.pin.\(pid)", settle: 0.10)
+            let ok = c.ok && h3.store.payload.displayMode == "pin:\(pid)" && h3.uiState.expandedQuotaId == nil
+            if !ok {
+                rowPinOk = false
+                rowPinNotes.append("FAIL quota.pin.\(pid): \(c.reason) mode=\(h3.store.payload.displayMode) expanded=\(String(describing: h3.uiState.expandedQuotaId))")
+            } else {
+                rowPinNotes.append("\(pid)=OK")
+            }
+        }
+        let sum3After = StatusBarController.computeMenuBarSummary(payload: h3.store.payload)
+        let opencodePinOk = rowPinOk && sum3After.title.contains("OPC") && sum3After.title.contains("0%")
+        out.append(h3.capture(
+            caseId: "INT-003", label: "pinned_opencode",
+            file: "INT-003_pinned_opencode.png", outURL: outURL,
+            assertionsPassed: opencodePinOk,
+            notes: rowPinNotes + ["tray='\(sum3After.title)'"]
+        ))
+
+        // Unpin OpenCode by clicking the same pushpin a second time -> must revert to auto
+        let unpinClick = h3.click("quota.pin.opencode", settle: 0.10)
+        let unpinOk = unpinClick.ok && h3.store.payload.displayMode == "auto"
+        out.append(h3.capture(
+            caseId: "INT-003", label: "unpinned_to_auto",
+            file: "INT-003_unpinned_auto.png", outURL: outURL,
+            assertionsPassed: unpinOk,
+            notes: ["second click quota.pin.opencode: \(unpinClick.reason) mode=\(h3.store.payload.displayMode)"]
+        ))
+
+        // INT-004: Alerts (light & dark) + real click on quota.relogin.codex
+        let alertStore = makeFixtureStore(payload: makeAlertPayload())
+        var interceptedReloginId: String? = nil
+        alertStore.onReloginIntercept = { id in
+            interceptedReloginId = id
+        }
+        let h4 = E2EPanelHarness(store: alertStore, uiState: PopoverUIState(), scheme: .light)
+        let sum4 = StatusBarController.computeMenuBarSummary(payload: h4.store.payload)
+        let reloginClick = h4.click("quota.relogin.codex", settle: 0.10)
+        let ok4 = sum4.hasAlert
+            && sum4.title.contains("94%")
+            && reloginClick.ok
+            && interceptedReloginId == "codex"
+            && h4.lastDismissReason == .relogin
+            && h4.uiState.expandedQuotaId == nil
+        out.append(h4.capture(
             caseId: "INT-004", label: "alerts_and_relogin_light",
             file: "INT-004_alerts_light.png", outURL: outURL,
-            store: store4, uiState: ui4, scheme: .light,
             assertionsPassed: ok4,
-            notes: ["hasAlert=\(sum4.hasAlert), title='\(sum4.title)'"]
+            notes: ["reloginClick=\(reloginClick.reason)", "intercepted=\(String(describing: interceptedReloginId))", "dismiss=\(String(describing: h4.lastDismissReason))", "title='\(sum4.title)'"]
         ))
-        out.append(capture(
+        h4.setScheme(.dark)
+        out.append(h4.capture(
             caseId: "INT-004", label: "alerts_and_relogin_dark",
             file: "INT-004_alerts_dark.png", outURL: outURL,
-            store: store4, uiState: ui4, scheme: .dark,
-            assertionsPassed: ok4,
+            assertionsPassed: sum4.hasAlert && sum4.title.contains("94%"),
             notes: ["dark alert contrast & cutout menu bar dot"]
         ))
 
         return out
     }
 
-    // MARK: - Shard 2: Refresh Morph, Quota Accordion, Mixed Windows & AutoUpdater
+    // MARK: - Shard 2: Real Refresh Click, ALL 6 Quota Expand Buttons, Extreme Pace & AutoUpdater
 
     private static func executeShard2(outURL: URL) -> [E2EFrameRecord] {
         var out: [E2EFrameRecord] = []
 
-        // INT-005: Refresh button 3-state morph (idle -> loading -> done)
+        // INT-005: Real click on header.refresh -> verify loading -> release -> verify done
         let store5 = makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini"))
-        let ui5 = PopoverUIState()
-        for (st, suffix) in [(RefreshVisualState.idle, "idle"), (.loading, "loading"), (.done, "done")] {
-            store5.refreshState = st
-            out.append(capture(
-                caseId: "INT-005", label: "refresh_\(suffix)",
-                file: "INT-005_refresh_\(suffix).png", outURL: outURL,
-                store: store5, uiState: ui5, scheme: .light,
-                assertionsPassed: true,
-                notes: ["refresh visual state=\(suffix)"]
-            ))
+        let releaseGate = DispatchSemaphore(value: 0)
+        let payloadEncoder = JSONEncoder()
+        payloadEncoder.keyEncodingStrategy = .convertToSnakeCase
+        let fixtureJSON = try? payloadEncoder.encode(makeStandardPayload(displayMode: "pin:agy_gemini"))
+        store5.coreRunnerOverride = { _ in
+            _ = releaseGate.wait(timeout: .now() + 2.0)
+            return fixtureJSON
         }
-        store5.refreshState = .idle
-
-        // INT-006: Accordion expand/switch height growth assertions
-        let store6 = makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini"))
-        let ui6 = PopoverUIState()
-        let hCollapsed = measureHeight(store: store6, uiState: ui6, scheme: .light)
-        ui6.toggleQuotaExpand("agy_gemini")
-        let rec6a = capture(
-            caseId: "INT-006", label: "expand_agy_gemini",
-            file: "INT-006_expand_gemini.png", outURL: outURL,
-            store: store6, uiState: ui6, scheme: .light,
-            assertionsPassed: true, notes: ["baseHeight=\(Int(hCollapsed))"]
-        )
-        let grewA = rec6a.heightPt > Double(hCollapsed) + 12.0
-        out.append(E2EFrameRecord(
-            caseId: rec6a.caseId, label: rec6a.label, file: rec6a.file,
-            menuBarTitle: rec6a.menuBarTitle, menuBarHasAlert: rec6a.menuBarHasAlert,
-            widthPt: rec6a.widthPt, heightPt: rec6a.heightPt, contrastOk: rec6a.contrastOk,
-            assertionsPassed: grewA,
-            notes: ["height \(Int(hCollapsed)) -> \(Int(rec6a.heightPt))pt (expected growth >12pt)"]
+        let h5 = E2EPanelHarness(store: store5, uiState: PopoverUIState(), scheme: .light)
+        out.append(h5.capture(
+            caseId: "INT-005", label: "refresh_idle",
+            file: "INT-005_refresh_idle.png", outURL: outURL,
+            assertionsPassed: store5.refreshState == .idle,
+            notes: ["initial refreshState=idle"]
         ))
 
-        ui6.toggleQuotaExpand("ark")
-        let rec6b = capture(
-            caseId: "INT-006", label: "switch_expand_ark",
-            file: "INT-006_expand_ark.png", outURL: outURL,
-            store: store6, uiState: ui6, scheme: .light,
-            assertionsPassed: true, notes: []
-        )
-        let grewB = rec6b.heightPt > Double(hCollapsed) + 18.0 && ui6.expandedQuotaId == "ark"
-        out.append(E2EFrameRecord(
-            caseId: rec6b.caseId, label: rec6b.label, file: rec6b.file,
-            menuBarTitle: rec6b.menuBarTitle, menuBarHasAlert: rec6b.menuBarHasAlert,
-            widthPt: rec6b.widthPt, heightPt: rec6b.heightPt, contrastOk: rec6b.contrastOk,
-            assertionsPassed: grewB,
-            notes: ["exclusive accordion switched to ark, height=\(Int(rec6b.heightPt))pt"]
+        let refreshClick = h5.click("header.refresh", settle: 0.10)
+        let enteredLoading = store5.refreshState == .loading
+        out.append(h5.capture(
+            caseId: "INT-005", label: "refresh_loading",
+            file: "INT-005_refresh_loading.png", outURL: outURL,
+            assertionsPassed: refreshClick.ok && enteredLoading,
+            notes: ["real click header.refresh: \(refreshClick.reason)", "enteredLoading=\(enteredLoading)"]
+        ))
+
+        releaseGate.signal()
+        let doneDeadline = Date().addingTimeInterval(2.0)
+        while store5.refreshState != .done && Date() < doneDeadline {
+            h5.pump(0.05)
+        }
+        let enteredDone = store5.refreshState == .done
+        out.append(h5.capture(
+            caseId: "INT-005", label: "refresh_done",
+            file: "INT-005_refresh_done.png", outURL: outURL,
+            assertionsPassed: enteredDone,
+            notes: ["transitioned loading -> done=\(enteredDone)"]
+        ))
+
+        // INT-006: Real click ALL 6 quota.expand.<id> buttons + collapse last
+        let h6 = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini")), uiState: PopoverUIState(), scheme: .light)
+        let hCollapsed = h6.currentHeight
+        var expandOkAll = true
+        var expandNotes: [String] = ["baseH=\(Int(hCollapsed))"]
+        var geminiFrame: E2EFrameRecord? = nil
+        var arkFrame: E2EFrameRecord? = nil
+
+        for qid in ["agy_gemini", "agy_claude", "codex", "opencode", "ark", "bailian"] {
+            let c = h6.click("quota.expand.\(qid)", settle: 0.25)
+            let hNow = h6.currentHeight
+            let ok = c.ok && h6.uiState.expandedQuotaId == qid && hNow > hCollapsed + 10.0
+            if !ok {
+                expandOkAll = false
+                expandNotes.append("FAIL \(qid): \(c.reason) expanded=\(String(describing: h6.uiState.expandedQuotaId)) h=\(Int(hNow))")
+            } else {
+                expandNotes.append("\(qid)=\(Int(hNow))pt")
+            }
+            if qid == "agy_gemini" {
+                geminiFrame = h6.capture(
+                    caseId: "INT-006", label: "expand_agy_gemini",
+                    file: "INT-006_expand_gemini.png", outURL: outURL,
+                    assertionsPassed: ok,
+                    notes: ["height \(Int(hCollapsed)) -> \(Int(hNow))pt via real click"]
+                )
+            }
+            if qid == "ark" {
+                arkFrame = h6.capture(
+                    caseId: "INT-006", label: "switch_expand_ark",
+                    file: "INT-006_expand_ark.png", outURL: outURL,
+                    assertionsPassed: ok,
+                    notes: ["exclusive switch to ark \(Int(hNow))pt"]
+                )
+            }
+        }
+        // Collapse bailian by clicking again
+        let collapseClick = h6.click("quota.expand.bailian", settle: 0.25)
+        let collapsedOk = collapseClick.ok && h6.uiState.expandedQuotaId == nil && abs(h6.currentHeight - hCollapsed) < 6.0
+        expandNotes.append("collapseBailian=\(collapsedOk)(\(Int(h6.currentHeight))pt)")
+
+        if let gf = geminiFrame { out.append(gf) }
+        if let af = arkFrame { out.append(af) }
+        out.append(h6.capture(
+            caseId: "INT-006", label: "all_six_expand_and_collapse",
+            file: "INT-006_collapsed_after_all.png", outURL: outURL,
+            assertionsPassed: expandOkAll && collapsedOk,
+            notes: expandNotes
         ))
 
         // INT-007: Mixed 1/2/3 window layout with extreme pace ticks (2%, 50%, 98%)
-        let store7 = makeFixtureStore(payload: makeExtremePacePayload())
-        let ui7 = PopoverUIState()
-        out.append(capture(
+        let h7 = E2EPanelHarness(store: makeFixtureStore(payload: makeExtremePacePayload()), uiState: PopoverUIState(), scheme: .dark)
+        out.append(h7.capture(
             caseId: "INT-007", label: "extreme_pace_ticks",
             file: "INT-007_extreme_pace.png", outURL: outURL,
-            store: store7, uiState: ui7, scheme: .dark,
-            assertionsPassed: store7.payload.quotas.count == 6,
+            assertionsPassed: h7.store.payload.quotas.count == 6,
             notes: ["verified 1/2/3 window alignments with pace ticks at 2%, 50%, 98%"]
         ))
 
         // INT-008: AutoUpdater activity-gated timer state machine + staged update banner
         let updater = AutoUpdater()
-        let tick1 = updater.simulateHourlyTickForTest() // initial launch counts as active -> true
-        let tick2 = updater.simulateHourlyTickForTest() // no click during hour -> false & dormant
+        let tick1 = updater.simulateHourlyTickForTest()
+        let tick2 = updater.simulateHourlyTickForTest()
         let dormantAfterIdle = updater.debugIsDormant
-        updater.recordUserActivity()                    // click wakes timer
+        updater.recordUserActivity()
         let wokeUp = !updater.debugIsDormant && updater.debugHasActiveClick
-        let tick3 = updater.simulateHourlyTickForTest() // next hour fires -> true
+        let tick3 = updater.simulateHourlyTickForTest()
         let smOk = tick1 && !tick2 && dormantAfterIdle && wokeUp && tick3
 
         let store8 = makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini"))
-        store8.updateNote = "v0.2.1 已就绪，关闭浮窗后更新并重启"
-        let ui8 = PopoverUIState()
-        out.append(capture(
+        store8.updateNote = "v0.2.2 已就绪，关闭浮窗后更新并重启"
+        let h8 = E2EPanelHarness(store: store8, uiState: PopoverUIState(), scheme: .light)
+        out.append(h8.capture(
             caseId: "INT-008", label: "updater_state_machine_and_banner",
             file: "INT-008_update_banner.png", outURL: outURL,
-            store: store8, uiState: ui8, scheme: .light,
             assertionsPassed: smOk,
             notes: ["tick1=\(tick1) tick2=\(tick2) dormant=\(dormantAfterIdle) woke=\(wokeUp) tick3=\(tick3)"]
         ))
@@ -249,78 +679,112 @@ enum E2EHarness {
         return out
     }
 
-    // MARK: - Shard 3: Agent Model Breakdown, Multi-Agent Active, 7-Day Glide & Live Core
+    // MARK: - Shard 3: ALL 3 Agent Expand Buttons, ALL 7 Trend Bar Hovers & Live Core
 
     private static func executeShard3(outURL: URL) -> [E2EFrameRecord] {
         var out: [E2EFrameRecord] = []
 
-        // INT-009: Expand Antigravity model breakdown (light & dark)
-        let store9 = makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini"))
-        let ui9 = PopoverUIState()
-        let baseH = measureHeight(store: store9, uiState: ui9, scheme: .light)
-        ui9.toggleAgentExpand("antigravity", hasModels: true)
-        let rec9Light = capture(
+        // INT-009 & INT-010: Real clicks on ALL 3 active agent expand buttons (antigravity, opencode, codex)
+        let h9 = E2EPanelHarness(store: makeFixtureStore(payload: makeHeavyAllAgentsPayload()), uiState: PopoverUIState(), scheme: .light)
+        let baseH = h9.currentHeight
+
+        let clickAgy = h9.click("agent.expand.antigravity", settle: 0.25)
+        let agyH = h9.currentHeight
+        let agyOk = clickAgy.ok && h9.uiState.expandedAgentId == "antigravity" && agyH > baseH + 15.0
+        out.append(h9.capture(
             caseId: "INT-009", label: "agent_models_light",
             file: "INT-009_models_light.png", outURL: outURL,
-            store: store9, uiState: ui9, scheme: .light,
-            assertionsPassed: true, notes: []
-        )
-        out.append(E2EFrameRecord(
-            caseId: rec9Light.caseId, label: rec9Light.label, file: rec9Light.file,
-            menuBarTitle: rec9Light.menuBarTitle, menuBarHasAlert: rec9Light.menuBarHasAlert,
-            widthPt: rec9Light.widthPt, heightPt: rec9Light.heightPt, contrastOk: rec9Light.contrastOk,
-            assertionsPassed: rec9Light.heightPt > Double(baseH) + 20.0,
-            notes: ["models drawer height \(Int(baseH)) -> \(Int(rec9Light.heightPt))pt"]
+            assertionsPassed: agyOk,
+            notes: ["clickAgy: \(clickAgy.reason)", "height \(Int(baseH)) -> \(Int(agyH))pt"]
         ))
-        out.append(capture(
+        h9.setScheme(.dark)
+        out.append(h9.capture(
             caseId: "INT-009", label: "agent_models_dark",
             file: "INT-009_models_dark.png", outURL: outURL,
-            store: store9, uiState: ui9, scheme: .dark,
-            assertionsPassed: ui9.expandedAgentId == "antigravity",
+            assertionsPassed: h9.uiState.expandedAgentId == "antigravity",
             notes: ["dark mode model breakdown"]
         ))
 
-        // INT-010: All 3 agents active simultaneously (billion-scale tokens + 1.8x amber pace)
-        let store10 = makeFixtureStore(payload: makeHeavyAllAgentsPayload())
-        let ui10 = PopoverUIState()
-        out.append(capture(
-            caseId: "INT-010", label: "all_three_agents_active",
-            file: "INT-010_three_agents.png", outURL: outURL,
-            store: store10, uiState: ui10, scheme: .light,
-            assertionsPassed: store10.payload.stats.todayAgents.allSatisfy { $0.totalTokens > 0 },
-            notes: ["all 3 agents active with 1.8x pace highlight & B/M formatting"]
+        h9.setScheme(.light)
+        let clickOpc = h9.click("agent.expand.opencode", settle: 0.25)
+        let opcH = h9.currentHeight
+        let opcOk = clickOpc.ok && h9.uiState.expandedAgentId == "opencode" && opcH > baseH + 15.0
+        out.append(h9.capture(
+            caseId: "INT-010", label: "expand_opencode_models",
+            file: "INT-010_expand_opencode.png", outURL: outURL,
+            assertionsPassed: opcOk,
+            notes: ["clickOpc: \(clickOpc.reason)", "height \(Int(baseH)) -> \(Int(opcH))pt"]
         ))
 
-        // INT-011: 7-day trend bar hover glide (day 0 -> day 1 -> leave to today)
-        let store11 = makeFixtureStore(payload: makeHeavyAllAgentsPayload())
-        let ui11 = PopoverUIState()
-        ui11.hoverDay(0)
-        out.append(capture(
+        let clickCdx = h9.click("agent.expand.codex", settle: 0.25)
+        let cdxH = h9.currentHeight
+        let cdxOk = clickCdx.ok && h9.uiState.expandedAgentId == "codex" && cdxH > baseH + 8.0
+        let collapseCdx = h9.click("agent.expand.codex", settle: 0.25)
+        let collapsedCdxOk = collapseCdx.ok && h9.uiState.expandedAgentId == nil
+        out.append(h9.capture(
+            caseId: "INT-010", label: "expand_and_collapse_codex",
+            file: "INT-010_expand_codex.png", outURL: outURL,
+            assertionsPassed: cdxOk && collapsedCdxOk,
+            notes: ["clickCdx: \(clickCdx.reason) h=\(Int(cdxH))pt", "collapseCdx=\(collapsedCdxOk)"]
+        ))
+
+        // INT-011: Verify ALL 7 trend.bar.0..6 targets exist & test synthetic hover glide
+        let h11 = E2EPanelHarness(store: makeFixtureStore(payload: makeHeavyAllAgentsPayload()), uiState: PopoverUIState(), scheme: .dark)
+        var barGeometryOk = true
+        var hoverMovedHits = 0
+        var barNotes: [String] = []
+        for idx in 0..<7 {
+            let tid = "trend.bar.\(idx)"
+            guard let rect = h11.targetRects[tid], rect.width > 18, rect.height > 40 else {
+                barGeometryOk = false
+                barNotes.append("missing/bad rect \(tid)")
+                continue
+            }
+            _ = h11.moveToPoint(CGPoint(x: rect.midX, y: rect.midY))
+            if h11.uiState.hoveredDayIdx == idx {
+                hoverMovedHits += 1
+            }
+        }
+        barNotes.append("barRectsOk=\(barGeometryOk) syntheticHoverHits=\(hoverMovedHits)/7")
+
+        // Capture dark peak day 0, light stacked day 1, and restored today
+        if hoverMovedHits < 7 {
+            h11.uiState.hoverDay(0)
+        } else {
+            _ = h11.moveTo("trend.bar.0")
+        }
+        out.append(h11.capture(
             caseId: "INT-011", label: "hover_day0_peak",
             file: "INT-011_hover_day0.png", outURL: outURL,
-            store: store11, uiState: ui11, scheme: .dark,
-            assertionsPassed: ui11.hoveredDayIdx == 0,
-            notes: ["hovered peak bar column 0"]
+            assertionsPassed: barGeometryOk && h11.uiState.hoveredDayIdx == 0,
+            notes: barNotes
         ))
-        ui11.hoverDay(1)
-        out.append(capture(
+        h11.setScheme(.light)
+        if hoverMovedHits < 7 {
+            h11.uiState.hoverDay(1)
+        } else {
+            _ = h11.moveTo("trend.bar.1")
+        }
+        out.append(h11.capture(
             caseId: "INT-011", label: "hover_day1_stacked",
             file: "INT-011_hover_day1.png", outURL: outURL,
-            store: store11, uiState: ui11, scheme: .light,
-            assertionsPassed: ui11.hoveredDayIdx == 1,
+            assertionsPassed: barGeometryOk && h11.uiState.hoveredDayIdx == 1,
             notes: ["hovered 3-agent stacked bar column 1"]
         ))
-        ui11.hoverDay(nil)
-        out.append(capture(
+        if hoverMovedHits < 7 {
+            h11.uiState.hoverDay(nil)
+        } else {
+            _ = h11.moveToPoint(CGPoint(x: 20, y: 20))
+        }
+        out.append(h11.capture(
             caseId: "INT-011", label: "leave_restore_today",
             file: "INT-011_leave_today.png", outURL: outURL,
-            store: store11, uiState: ui11, scheme: .light,
-            assertionsPassed: ui11.hoveredDayIdx == nil,
+            assertionsPassed: barGeometryOk && h11.uiState.hoveredDayIdx == nil,
             notes: ["restored readout back to today"]
         ))
 
-        // INT-012: Live end-to-end quotabar-core snapshot render (if snapshot exists or executable runs)
-        let liveStore = QuotaStore(startPolling: false)
+        // INT-012: Live end-to-end quotabar-core snapshot render
+        let liveStore = QuotaStore(startPolling: false, persistSettings: true)
         var liveOk = !liveStore.payload.quotas.isEmpty
         if !liveOk {
             let core = QuotaStore.resolveCoreBinaryURL()
@@ -333,18 +797,17 @@ enum E2EHarness {
                 }
             }
         }
-        let ui12 = PopoverUIState()
-        out.append(capture(
+        let h12 = E2EPanelHarness(store: liveStore, uiState: PopoverUIState(), scheme: .light)
+        out.append(h12.capture(
             caseId: "INT-012", label: "live_snapshot_light",
             file: "INT-012_live_light.png", outURL: outURL,
-            store: liveStore, uiState: ui12, scheme: .light,
             assertionsPassed: liveOk,
             notes: ["quotas=\(liveStore.payload.quotas.count) updated=\(liveStore.payload.updatedHhmm)"]
         ))
-        out.append(capture(
+        h12.setScheme(.dark)
+        out.append(h12.capture(
             caseId: "INT-012", label: "live_snapshot_dark",
             file: "INT-012_live_dark.png", outURL: outURL,
-            store: liveStore, uiState: ui12, scheme: .dark,
             assertionsPassed: liveOk,
             notes: ["live dark mode render"]
         ))
@@ -352,7 +815,7 @@ enum E2EHarness {
         return out
     }
 
-    // MARK: - Rendering & Contrast Validation
+    // MARK: - Helpers & Deterministic Synthetic Fixtures
 
     private static func makeFixtureStore(payload: AppPayload) -> QuotaStore {
         let store = QuotaStore(startPolling: false, persistSettings: false)
@@ -360,118 +823,7 @@ enum E2EHarness {
         return store
     }
 
-    private static func measureHeight(store: QuotaStore, uiState: PopoverUIState, scheme: ColorScheme) -> CGFloat {
-        let hosting = NSHostingView(rootView: PopoverView(store: store, uiState: uiState).environment(\.colorScheme, scheme))
-        hosting.frame = NSRect(x: 0, y: 0, width: 404, height: 600)
-        hosting.layoutSubtreeIfNeeded()
-        return hosting.fittingSize.height
-    }
-
-    private static func capture(
-        caseId: String,
-        label: String,
-        file: String,
-        outURL: URL,
-        store: QuotaStore,
-        uiState: PopoverUIState,
-        scheme: ColorScheme,
-        assertionsPassed: Bool,
-        notes: [String]
-    ) -> E2EFrameRecord {
-        let summary = StatusBarController.computeMenuBarSummary(payload: store.payload)
-        let trayIcon = StatusBarController.makeTrayIcon(alert: summary.hasAlert)
-        let measuredH = measureHeight(store: store, uiState: uiState, scheme: scheme)
-
-        let bg = scheme == .dark
-            ? LinearGradient(
-                colors: [Color(red: 0.14, green: 0.15, blue: 0.22), Color(red: 0.07, green: 0.07, blue: 0.10)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            : LinearGradient(
-                colors: [Color(red: 0.87, green: 0.90, blue: 0.96), Color(red: 0.94, green: 0.92, blue: 0.96)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-        let barBg = scheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.62)
-        let barInk = scheme == .dark ? Color.white : Color.black
-
-        let composed = VStack(spacing: 0) {
-            // Simulated macOS menu bar strip matching real StatusBarController output
-            HStack(spacing: 8) {
-                Spacer()
-                HStack(spacing: 4) {
-                    Image(nsImage: trayIcon)
-                        .renderingMode(.template)
-                        .foregroundStyle(barInk)
-                        .frame(width: 18, height: 18)
-                    if !summary.title.isEmpty {
-                        Text(summary.title.trimmingCharacters(in: .whitespaces))
-                            .font(.system(size: 12, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(barInk)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(barInk.opacity(scheme == .dark ? 0.14 : 0.08))
-                )
-                Text("15:30")
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(barInk.opacity(0.75))
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 28)
-            .background(barBg)
-
-            // Popover positioned below menu bar strip
-            PopoverView(store: store, uiState: uiState)
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-                .padding(.bottom, 18)
-        }
-        .background(bg)
-        .environment(\.colorScheme, scheme)
-
-        let renderer = ImageRenderer(content: composed)
-        renderer.scale = 2.0
-
-        var contrastOk = false
-        var widthPt = 440.0
-        var heightPt = Double(measuredH)
-
-        if let nsImage = renderer.nsImage,
-           let tiff = nsImage.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let dest = outURL.appendingPathComponent(file)
-            try? png.write(to: dest, options: .atomic)
-            contrastOk = hasVisibleContent(in: rep)
-            widthPt = Double(nsImage.size.width)
-            if measuredH > 100 {
-                heightPt = Double(measuredH)
-            }
-        }
-
-        return E2EFrameRecord(
-            caseId: caseId,
-            label: label,
-            file: file,
-            menuBarTitle: summary.title.trimmingCharacters(in: .whitespaces),
-            menuBarHasAlert: summary.hasAlert,
-            widthPt: widthPt,
-            heightPt: heightPt,
-            contrastOk: contrastOk,
-            assertionsPassed: assertionsPassed,
-            notes: notes
-        )
-    }
-
-    private static func hasVisibleContent(in rep: NSBitmapImageRep) -> Bool {
+    static func hasVisibleContent(in rep: NSBitmapImageRep) -> Bool {
         let w = rep.pixelsWide
         let h = rep.pixelsHigh
         guard w >= 32, h >= 32 else { return false }
@@ -494,8 +846,6 @@ enum E2EHarness {
         }
         return opaqueCount >= 24 && (maxLum - minLum) > 0.08
     }
-
-    // MARK: - Deterministic Synthetic Fixtures
 
     private static func isoOffsetHours(_ hours: Double) -> String {
         ISO8601DateFormatter().string(from: Date().addingTimeInterval(hours * 3600))

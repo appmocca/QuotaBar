@@ -88,7 +88,7 @@ enum QuotaBarEntry {
 
         if args.contains("--run-e2e") {
             let app = NSApplication.shared
-            app.setActivationPolicy(.prohibited)
+            app.setActivationPolicy(.accessory)
             var shard = "all"
             if let idx = args.firstIndex(of: "--shard"), args.count > idx + 1 {
                 shard = args[idx + 1]

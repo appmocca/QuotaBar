@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJ_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/quotabar-target}"
+export CARGO_TARGET_DIR="$TARGET_DIR"
 APP_DIR="${OUTPUT_APP_DIR:-/Applications/QuotaBar.app}"
 APP_VERSION="${APP_VERSION:-$(awk -F'"' '/^version = / {print $2; exit}' "$PROJ_DIR/Cargo.toml")}"
 if [ -z "$APP_VERSION" ]; then
-  APP_VERSION="0.2.0"
+  APP_VERSION="0.2.1"
 fi
 
 echo "==> [1/4] Building Rust engine (quotabar-core, release)..."

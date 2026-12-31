@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.1)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -17,18 +23,26 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Build and package QuotaBar (arm64)
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/quotabar-target
           RELEASE_OUT_DIR: ${{ runner.temp }}/quotabar-release
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
           APP_VERSION="$VERSION" ./scripts/package_release.sh
+
+      - name: Verify app signature
+        run: |
+          codesign --verify --deep --strict "${{ runner.temp }}/quotabar-release/QuotaBar.app"
 
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             ${{ runner.temp }}/quotabar-release/QuotaBar-macos-arm64.zip
             ${{ runner.temp }}/quotabar-release/QuotaBar-macos-arm64.zip.sha256
