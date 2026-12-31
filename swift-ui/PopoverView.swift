@@ -7,6 +7,7 @@ final class PopoverUIState: ObservableObject {
     @Published var hoveredDayIdx: Int? = nil
     @Published var hoveredQuotaId: String? = nil
     @Published var hoveredAgentId: String? = nil
+    @Published var hoveredPaceId: String? = nil
     @Published var isPinMenuOpen = false
 
     func resetTransient() {
@@ -14,6 +15,7 @@ final class PopoverUIState: ObservableObject {
         hoveredDayIdx = nil
         hoveredQuotaId = nil
         hoveredAgentId = nil
+        hoveredPaceId = nil
     }
 
     func togglePinMenu() {
@@ -46,6 +48,64 @@ final class PopoverUIState: ObservableObject {
     func hoverQuota(_ id: String?) {
         hoveredQuotaId = id
     }
+
+    func hoverPace(_ id: String?) {
+        hoveredPaceId = id
+    }
+}
+
+struct PaceEvaluation {
+    enum Tone {
+        case ahead
+        case aheadCritical
+        case under
+        case balanced
+    }
+
+    let statusText: String
+    let benchmarkText: String
+    let tone: Tone
+    let diffInt: Int
+    let usedInt: Int
+    let paceInt: Int
+
+    static func evaluate(window w: QuotaWindow) -> PaceEvaluation? {
+        guard let pace = w.pacePercent else { return nil }
+        let usedInt = Int(w.usedPercent.rounded())
+        let paceInt = Int(pace.rounded())
+        let diff = usedInt - paceInt
+        let usedText = Formatters.percentInt(w.usedPercent)
+        let benchmarkText = "\(w.label) · 此时基准 \(paceInt)% · 已用 \(usedText)"
+        if diff > 2 {
+            let tone: Tone = (diff >= 20 || w.usedPercent >= 90) ? .aheadCritical : .ahead
+            return PaceEvaluation(
+                statusText: "用量超速 · 高于基准 \(diff) 个百分点",
+                benchmarkText: benchmarkText,
+                tone: tone,
+                diffInt: diff,
+                usedInt: usedInt,
+                paceInt: paceInt
+            )
+        } else if diff < -2 {
+            return PaceEvaluation(
+                statusText: "余量充裕 · 低于基准 \(-diff) 个百分点",
+                benchmarkText: benchmarkText,
+                tone: .under,
+                diffInt: diff,
+                usedInt: usedInt,
+                paceInt: paceInt
+            )
+        } else {
+            return PaceEvaluation(
+                statusText: "节奏均衡 · 基本持平",
+                benchmarkText: benchmarkText,
+                tone: .balanced,
+                diffInt: diff,
+                usedInt: usedInt,
+                paceInt: paceInt
+            )
+        }
+    }
 }
 
 struct PopoverView: View {
@@ -62,6 +122,8 @@ struct PopoverView: View {
     @State private var checkProgress: CGFloat = 1
     @State private var cardsNaturalHeight: CGFloat = 520
     @State private var pillFrame: CGRect = CGRect(x: 96, y: 13, width: 120, height: 24)
+    @State private var paceTickRects: [String: CGRect] = [:]
+    @State private var paceBubbleSize: CGSize = CGSize(width: 158, height: 42)
     @Namespace private var chartNS
 
     init(
@@ -129,6 +191,14 @@ struct PopoverView: View {
             .frame(width: 404)
             .zIndex(0)
 
+            // Floating pace tick callout bubble (non-interactive so clicks pass straight through)
+            if !uiState.isPinMenuOpen, let paceCallout = activePaceCallout {
+                paceCalloutOverlay(paceCallout)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                    .zIndex(35)
+            }
+
             // Full-panel transparent click interceptor above base content, strictly below dropdown.
             if uiState.isPinMenuOpen {
                 Color.black.opacity(0.001)
@@ -165,6 +235,9 @@ struct PopoverView: View {
         .onPreferenceChange(E2ETargetRectsKey.self) { rects in
             onTargetRectsChange?(rects)
         }
+        .onPreferenceChange(PaceTickRectsKey.self) { rects in
+            paceTickRects = rects
+        }
         .frame(width: 404)
         .background(
             ZStack {
@@ -184,6 +257,7 @@ struct PopoverView: View {
                     .padding(0.75)
             }
         )
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .background(
             GeometryReader { geo in
                 Color.clear.preference(key: PopoverHeightKey.self, value: geo.size.height)
@@ -563,7 +637,7 @@ struct PopoverView: View {
                             if q.windows.count <= 2 {
                                 HStack(spacing: 8) {
                                     ForEach(q.windows) { w in
-                                        windowGauge(w)
+                                        windowGauge(w, quotaId: q.id)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -571,12 +645,12 @@ struct PopoverView: View {
                                 VStack(spacing: 5) {
                                     HStack(spacing: 8) {
                                         ForEach(Array(q.windows.prefix(2))) { w in
-                                            windowGauge(w)
+                                            windowGauge(w, quotaId: q.id)
                                         }
                                     }
                                     HStack(spacing: 8) {
                                         ForEach(Array(q.windows.dropFirst(2))) { w in
-                                            windowGauge(w)
+                                            windowGauge(w, quotaId: q.id)
                                         }
                                     }
                                 }
@@ -676,8 +750,108 @@ struct PopoverView: View {
         }
     }
 
-    private func windowGauge(_ w: QuotaWindow) -> some View {
+    private var activePaceCallout: (eval: PaceEvaluation, anchor: CGRect)? {
+        guard let paceId = uiState.hoveredPaceId,
+              let anchor = paceTickRects[paceId] else {
+            return nil
+        }
+        let parts = paceId.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2,
+              let q = store.payload.quotas.first(where: { $0.id == parts[0] }),
+              let w = q.windows.first(where: { $0.key == parts[1] }),
+              let eval = PaceEvaluation.evaluate(window: w) else {
+            return nil
+        }
+        return (eval, anchor)
+    }
+
+    private func paceStatusColor(_ tone: PaceEvaluation.Tone) -> Color {
+        switch tone {
+        case .aheadCritical: return p.danger
+        case .ahead: return p.amber
+        case .under: return p.ok
+        case .balanced: return p.lavender
+        }
+    }
+
+    private func paceCalloutOverlay(_ callout: (eval: PaceEvaluation, anchor: CGRect)) -> some View {
+        let bubbleW = max(120, paceBubbleSize.width)
+        let bubbleH = max(36, paceBubbleSize.height)
+        let minBubbleX: CGFloat = 12
+        let maxBubbleX: CGFloat = 404 - bubbleW - 12
+        let desiredBubbleX = callout.anchor.midX - bubbleW / 2
+        let bubbleX = max(minBubbleX, min(maxBubbleX, desiredBubbleX))
+        let flipBelow = (callout.anchor.minY - bubbleH - 6) < 8
+        let bubbleY = flipBelow ? (callout.anchor.maxY + 6) : (callout.anchor.minY - bubbleH - 6)
+        let pointerX = max(bubbleX + 10, min(bubbleX + bubbleW - 10, callout.anchor.midX))
+        let pointerLocalX = pointerX - bubbleX
+
+        let bubbleCard = VStack(alignment: .leading, spacing: 2) {
+            Text(callout.eval.statusText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(paceStatusColor(callout.eval.tone))
+                .lineLimit(1)
+            Text(callout.eval.benchmarkText)
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundStyle(p.muted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .fixedSize()
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(p.popoverBg)
+                .shadow(color: p.popoverShadow.opacity(0.85), radius: 8, x: 0, y: 3)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(p.lineStrong, lineWidth: 0.75)
+        )
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: PaceBubbleSizeKey.self, value: geo.size)
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if flipBelow {
+                PacePointerTriangleShape()
+                    .fill(p.popoverBg)
+                    .rotationEffect(.degrees(180))
+                    .frame(width: 7, height: 4)
+                    .overlay(
+                        PacePointerBorderShape()
+                            .stroke(p.lineStrong, lineWidth: 0.75)
+                            .rotationEffect(.degrees(180))
+                    )
+                    .offset(x: pointerLocalX - 3.5, y: 0.5)
+                bubbleCard
+            } else {
+                bubbleCard
+                PacePointerTriangleShape()
+                    .fill(p.popoverBg)
+                    .frame(width: 7, height: 4)
+                    .overlay(
+                        PacePointerBorderShape()
+                            .stroke(p.lineStrong, lineWidth: 0.75)
+                    )
+                    .offset(x: pointerLocalX - 3.5, y: -0.5)
+            }
+        }
+        .onPreferenceChange(PaceBubbleSizeKey.self) { sz in
+            if sz.width > 20 && sz.height > 20 {
+                paceBubbleSize = sz
+            }
+        }
+        .offset(x: bubbleX, y: bubbleY)
+    }
+
+    private func windowGauge(_ w: QuotaWindow, quotaId: String) -> some View {
         let frac = CGFloat(max(0, min(100, w.usedPercent)) / 100.0)
+        let paceId = "\(quotaId):\(w.key)"
+        let isPaceHovered = uiState.hoveredPaceId == paceId
         return HStack(spacing: 5) {
             Text(w.label)
                 .font(.system(size: 10))
@@ -686,6 +860,7 @@ struct PopoverView: View {
 
             GeometryReader { geo in
                 let width = geo.size.width
+                let trackFrame = geo.frame(in: .named("popoverRoot"))
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(p.track)
@@ -700,22 +875,54 @@ struct PopoverView: View {
                         let pf = CGFloat(max(0, min(100, pace)) / 100.0)
                         let rawX = width * pf
                         let clampedX = max(1, min(width - 1, rawX))
+                        let hitW = min(24, max(8, width))
+                        let hitX = max(0, min(max(0, width - hitW), clampedX - hitW / 2))
+                        let tickRect = CGRect(
+                            x: trackFrame.minX + clampedX - 1,
+                            y: trackFrame.midY - 6,
+                            width: 2,
+                            height: 12
+                        )
+                        let hoverRect = CGRect(
+                            x: trackFrame.minX + hitX,
+                            y: trackFrame.midY - 7.5,
+                            width: hitW,
+                            height: 15
+                        )
+
                         // Subtle card-colored halo keeps tick legible even across lavender fill
                         ZStack {
                             RoundedRectangle(cornerRadius: 1, style: .continuous)
                                 .fill(p.card)
-                                .frame(width: 2.5, height: 10)
-                            RoundedRectangle(cornerRadius: 0.5, style: .continuous)
-                                .fill(p.paceTick)
-                                .frame(width: 1, height: 10)
+                                .frame(width: isPaceHovered ? 3.2 : 2.5, height: isPaceHovered ? 12 : 10)
+                            RoundedRectangle(cornerRadius: 0.6, style: .continuous)
+                                .fill(isPaceHovered ? p.lavender : p.paceTick)
+                                .frame(width: isPaceHovered ? 1.6 : 1.0, height: isPaceHovered ? 12 : 10)
                         }
-                        .offset(x: clampedX - 1.25)
+                        .offset(x: clampedX - (isPaceHovered ? 1.6 : 1.25))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isPaceHovered)
+
+                        // Generous non-overlapping passive hover target centered on the vertical pace tick
+                        Color.black.opacity(0.001)
+                            .frame(width: hitW, height: 15)
+                            .offset(x: hitX)
+                            .onHover { hovering in
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
+                                    if hovering {
+                                        uiState.hoverPace(paceId)
+                                    } else if uiState.hoveredPaceId == paceId {
+                                        uiState.hoverPace(nil)
+                                    }
+                                }
+                            }
+                            .preference(key: PaceTickRectsKey.self, value: [paceId: tickRect])
+                            .preference(key: E2ETargetRectsKey.self, value: ["quota.pace.\(quotaId).\(w.key)": hoverRect])
                     }
                 }
-                .frame(height: 10)
+                .frame(height: 15)
                 .frame(maxHeight: .infinity)
             }
-            .frame(height: 12)
+            .frame(height: 15)
 
             Text(Formatters.percentInt(w.usedPercent))
                 .font(.system(size: 11, weight: .medium))
@@ -1111,6 +1318,44 @@ private struct E2ETargetRectsKey: PreferenceKey {
         for (k, v) in nextValue() {
             value[k] = v
         }
+    }
+}
+
+private struct PaceTickRectsKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        for (k, v) in nextValue() {
+            value[k] = v
+        }
+    }
+}
+
+private struct PaceBubbleSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 { value = next }
+    }
+}
+
+private struct PacePointerTriangleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: rect.width, y: 0))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.height))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct PacePointerBorderShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: rect.midX, y: rect.height))
+        p.addLine(to: CGPoint(x: rect.width, y: 0))
+        return p
     }
 }
 

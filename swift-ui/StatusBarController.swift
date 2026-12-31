@@ -71,9 +71,16 @@ final class StatusBarController: NSObject {
         fx.layer?.cornerRadius = 18
         fx.layer?.cornerCurve = .continuous
         fx.layer?.masksToBounds = true
+        fx.maskImage = Self.makeContinuousCornerMaskImage(cornerRadius: 18)
         fx.autoresizingMask = [.width, .height]
 
         hostingView.frame = fx.bounds
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.layer?.isOpaque = false
+        hostingView.layer?.cornerRadius = 18
+        hostingView.layer?.cornerCurve = .continuous
+        hostingView.layer?.masksToBounds = true
         hostingView.autoresizingMask = [.width, .height]
         fx.addSubview(hostingView)
         panel.contentView = fx
@@ -197,6 +204,7 @@ final class StatusBarController: NSObject {
         }
 
         panel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: targetH), display: true)
+        panel.invalidateShadow()
         panel.ignoresMouseEvents = false
         if !isVisible {
             panel.alphaValue = 0
@@ -268,14 +276,19 @@ final class StatusBarController: NSObject {
 
         guard isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             panel.setFrame(frame, display: isVisible)
+            panel.invalidateShadow()
             return
         }
 
-        NSAnimationContext.runAnimationGroup { ctx in
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.21
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
             panel.animator().setFrame(frame, display: true)
-        }
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                self?.panel.invalidateShadow()
+            }
+        })
     }
 
     private func installMonitors() {
@@ -452,6 +465,49 @@ final class StatusBarController: NSObject {
 
     @objc private func menuQuit() {
         NSApp.terminate(nil)
+    }
+
+    /// Continuous squircle mask image for NSVisualEffectView (.behindWindow) so WindowServer
+    /// clips behind-window CABackdropLayer and window shadow cleanly with zero square corner bleed.
+    static func makeContinuousCornerMaskImage(cornerRadius: CGFloat = 18) -> NSImage {
+        let ptSide: CGFloat = 60
+        let pxSide = 120
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxSide,
+            pixelsHigh: pxSide,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(size: NSSize(width: ptSide, height: ptSide))
+        }
+        rep.size = NSSize(width: ptSide, height: ptSide)
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            let cg = ctx.cgContext
+            cg.clear(CGRect(x: 0, y: 0, width: ptSide, height: ptSide))
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .path(in: CGRect(x: 0, y: 0, width: ptSide, height: ptSide))
+            cg.addPath(shape.cgPath)
+            cg.setFillColor(NSColor.black.cgColor)
+            cg.fillPath()
+            ctx.flushGraphics()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let img = NSImage(size: NSSize(width: ptSide, height: ptSide))
+        img.addRepresentation(rep)
+        let cap: CGFloat = 28 // > 1.5287 * 18pt to preserve exact continuous squircle corners
+        img.capInsets = NSEdgeInsets(top: cap, left: cap, bottom: cap, right: cap)
+        img.resizingMode = .stretch
+        return img
     }
 
     /// Vector monochrome template menu bar icon (18x18pt @2x Retina).

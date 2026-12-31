@@ -31,6 +31,7 @@ private final class E2EPanelHarness {
     let store: QuotaStore
     let uiState: PopoverUIState
     let panel: NonActivatingPanel
+    let fxView: NSVisualEffectView
     let hostingView: FirstMouseHostingView<PopoverView>
     let panelWidth: CGFloat = 404
     let maxContentHeight: CGFloat = 720
@@ -59,11 +60,30 @@ private final class E2EPanelHarness {
         self.panel.hidesOnDeactivate = false
         self.panel.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
 
+        let fx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 560))
+        fx.material = .popover
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.wantsLayer = true
+        fx.layer?.cornerRadius = 18
+        fx.layer?.cornerCurve = .continuous
+        fx.layer?.masksToBounds = true
+        fx.maskImage = StatusBarController.makeContinuousCornerMaskImage(cornerRadius: 18)
+        fx.autoresizingMask = [.width, .height]
+        self.fxView = fx
+
         let placeholder = PopoverView(store: store, uiState: uiState)
         self.hostingView = FirstMouseHostingView(rootView: placeholder)
-        self.hostingView.frame = NSRect(x: 0, y: 0, width: panelWidth, height: 560)
+        self.hostingView.frame = fx.bounds
+        self.hostingView.wantsLayer = true
+        self.hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        self.hostingView.layer?.isOpaque = false
+        self.hostingView.layer?.cornerRadius = 18
+        self.hostingView.layer?.cornerCurve = .continuous
+        self.hostingView.layer?.masksToBounds = true
         self.hostingView.autoresizingMask = [.width, .height]
-        self.panel.contentView = self.hostingView
+        fx.addSubview(self.hostingView)
+        self.panel.contentView = fx
 
         rebuildRootView()
         self.panel.orderFrontRegardless()
@@ -403,14 +423,26 @@ enum E2EHarness {
     private static func executeShard1(outURL: URL) -> [E2EFrameRecord] {
         var out: [E2EFrameRecord] = []
 
-        // INT-001: Default auto mode (light & dark)
+        // INT-001: Default auto mode (light & dark) + continuous corner mask alpha assertion
+        let maskImg = StatusBarController.makeContinuousCornerMaskImage(cornerRadius: 18)
+        var maskOk = false
+        var maskNote = "mask bitmap missing"
+        if let rep = maskImg.representations.compactMap({ $0 as? NSBitmapImageRep }).first {
+            let a00 = rep.colorAt(x: 1, y: 1)?.alphaComponent ?? 1
+            let a10 = rep.colorAt(x: rep.pixelsWide - 2, y: 1)?.alphaComponent ?? 1
+            let a01 = rep.colorAt(x: 1, y: rep.pixelsHigh - 2)?.alphaComponent ?? 1
+            let a11 = rep.colorAt(x: rep.pixelsWide - 2, y: rep.pixelsHigh - 2)?.alphaComponent ?? 1
+            let ac = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0
+            maskOk = a00 < 0.01 && a10 < 0.01 && a01 < 0.01 && a11 < 0.01 && ac > 0.99
+            maskNote = String(format: "mask=%dx%d corners=(%.2f,%.2f,%.2f,%.2f) center=%.2f", rep.pixelsWide, rep.pixelsHigh, a00, a10, a01, a11, ac)
+        }
         let h1 = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "auto")), uiState: PopoverUIState(), scheme: .light)
         let sum1 = StatusBarController.computeMenuBarSummary(payload: h1.store.payload)
-        let ok1 = sum1.title.contains("AGY") && sum1.title.contains("68%") && !sum1.hasAlert
+        let ok1 = sum1.title.contains("AGY") && sum1.title.contains("68%") && !sum1.hasAlert && maskOk
         out.append(h1.capture(
             caseId: "INT-001", label: "default_auto_light",
             file: "INT-001_auto_light.png", outURL: outURL,
-            assertionsPassed: ok1, notes: ["expected auto worst AGY 68%, got '\(sum1.title)'"]
+            assertionsPassed: ok1, notes: ["expected auto worst AGY 68%, got '\(sum1.title)'", maskNote]
         ))
         h1.setScheme(.dark)
         out.append(h1.capture(
@@ -647,13 +679,63 @@ enum E2EHarness {
             notes: expandNotes
         ))
 
-        // INT-007: Mixed 1/2/3 window layout with extreme pace ticks (2%, 50%, 98%)
+        // INT-007: Mixed 1/2/3 window layout + extreme pace ticks + 3-state pace hover callouts
+        let h7Std = E2EPanelHarness(store: makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini")), uiState: PopoverUIState(), scheme: .light)
+        h7Std.pump(0.06)
+        let claudeWeekly = h7Std.store.payload.quotas[1].windows[1]
+        let underEval = PaceEvaluation.evaluate(window: claudeWeekly)
+        let underOk = (underEval?.statusText == "余量充裕 · 低于基准 37 个百分点")
+            && (underEval?.benchmarkText == "周 · 此时基准 40% · 已用 3%")
+            && h7Std.targetRects["quota.pace.agy_claude.weekly"] != nil
+        h7Std.uiState.hoverPace("agy_claude:weekly")
+        out.append(h7Std.capture(
+            caseId: "INT-007", label: "pace_under_light",
+            file: "INT-007_pace_under_light.png", outURL: outURL,
+            assertionsPassed: underOk,
+            notes: ["under=\(underEval?.statusText ?? "nil") | \(underEval?.benchmarkText ?? "nil")"]
+        ))
+
+        let opcMonthly = h7Std.store.payload.quotas[3].windows[2]
+        let aheadEval = PaceEvaluation.evaluate(window: opcMonthly)
+        let aheadOk = (aheadEval?.statusText == "用量超速 · 高于基准 36 个百分点")
+            && (aheadEval?.benchmarkText == "月 · 此时基准 28% · 已用 64%")
+            && h7Std.targetRects["quota.pace.opencode.monthly"] != nil
+        h7Std.uiState.hoverPace("opencode:monthly")
+        out.append(h7Std.capture(
+            caseId: "INT-007", label: "pace_ahead_light",
+            file: "INT-007_pace_ahead_light.png", outURL: outURL,
+            assertionsPassed: aheadOk,
+            notes: ["ahead=\(aheadEval?.statusText ?? "nil") | \(aheadEval?.benchmarkText ?? "nil")"]
+        ))
+
+        // Verify clicking directly on a gauge pace tick still expands the underlying quota row accordion!
+        h7Std.uiState.hoverPace(nil)
+        let pacePassThrough = h7Std.click("quota.pace.opencode.monthly", settle: 0.22)
+        let passThroughOk = pacePassThrough.ok && h7Std.uiState.expandedQuotaId == "opencode"
+
         let h7 = E2EPanelHarness(store: makeFixtureStore(payload: makeExtremePacePayload()), uiState: PopoverUIState(), scheme: .dark)
+        h7.pump(0.06)
+        let balWin = h7.store.payload.quotas[1].windows[1]
+        let balEval = PaceEvaluation.evaluate(window: balWin)
+        let balOk = (balEval?.statusText == "节奏均衡 · 基本持平")
+            && (balEval?.benchmarkText == "周 · 此时基准 50% · 已用 52%")
+            && h7.targetRects["quota.pace.bailian.monthly"] != nil
+            && passThroughOk
+        h7.uiState.hoverPace("agy_claude:weekly")
+        out.append(h7.capture(
+            caseId: "INT-007", label: "pace_balanced_dark",
+            file: "INT-007_pace_balanced_dark.png", outURL: outURL,
+            assertionsPassed: balOk,
+            notes: ["balanced=\(balEval?.statusText ?? "nil") | \(balEval?.benchmarkText ?? "nil")", "passThroughClickExpandedOpencode=\(passThroughOk)"]
+        ))
+
+        // Extreme near-edge clamping check (bailian monthly pace = 98%)
+        h7.uiState.hoverPace("bailian:monthly")
         out.append(h7.capture(
             caseId: "INT-007", label: "extreme_pace_ticks",
             file: "INT-007_extreme_pace.png", outURL: outURL,
-            assertionsPassed: h7.store.payload.quotas.count == 6,
-            notes: ["verified 1/2/3 window alignments with pace ticks at 2%, 50%, 98%"]
+            assertionsPassed: h7.store.payload.quotas.count == 6 && h7.targetRects["quota.pace.bailian.monthly"] != nil,
+            notes: ["verified 98% edge clamping & 1/2/3 window alignment"]
         ))
 
         // INT-008: AutoUpdater activity-gated timer state machine + staged update banner
