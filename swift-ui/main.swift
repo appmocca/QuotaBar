@@ -76,14 +76,14 @@ enum QuotaBarEntry {
             if let idx = args.firstIndex(of: "--current-version"), args.count > idx + 1 {
                 overrideVer = args[idx + 1]
             }
-            let sem = DispatchSemaphore(value: 0)
-            var exitCode: Int32 = 1
-            Task.detached {
-                exitCode = await AutoUpdater.dryRunCheck(currentVersionOverride: overrideVer)
-                sem.signal()
+            Task {
+                let exitCode = await AutoUpdater.dryRunCheck(currentVersionOverride: overrideVer)
+                fflush(stdout)
+                fflush(stderr)
+                exit(exitCode)
             }
-            sem.wait()
-            exit(exitCode)
+            RunLoop.main.run()
+            return
         }
 
         if args.contains("--run-e2e") {

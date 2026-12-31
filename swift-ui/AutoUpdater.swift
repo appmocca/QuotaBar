@@ -395,7 +395,7 @@ final class AutoUpdater {
     }
 
     /// CLI self-test helper: `--check-update-dry-run [--current-version X.Y.Z]`
-    static func dryRunCheck(currentVersionOverride: String?) async -> Int32 {
+    nonisolated static func dryRunCheck(currentVersionOverride: String?) async -> Int32 {
         let current = currentVersionOverride
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             ?? "0.2.0"
