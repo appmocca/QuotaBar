@@ -9,13 +9,25 @@ final class PopoverUIState: ObservableObject {
     @Published var hoveredAgentId: String? = nil
     @Published var hoveredPaceId: String? = nil
     @Published var isPinMenuOpen = false
+    @Published var isSettingsOpen = false
 
     func resetTransient() {
         isPinMenuOpen = false
+        isSettingsOpen = false
         hoveredDayIdx = nil
         hoveredQuotaId = nil
         hoveredAgentId = nil
         hoveredPaceId = nil
+    }
+
+    func openSettings() {
+        isPinMenuOpen = false
+        hoveredPaceId = nil
+        isSettingsOpen = true
+    }
+
+    func closeSettings() {
+        isSettingsOpen = false
     }
 
     func togglePinMenu() {
@@ -69,15 +81,61 @@ struct PaceEvaluation {
     let usedInt: Int
     let paceInt: Int
 
-    static func evaluate(window w: QuotaWindow) -> PaceEvaluation? {
+    static func evaluate(window w: QuotaWindow, mode: QuotaViewMode = .used) -> PaceEvaluation? {
         guard let pace = w.pacePercent else { return nil }
-        let usedInt = Int(w.usedPercent.rounded())
-        let paceInt = Int(pace.rounded())
+        let clampedUsed = max(0.0, min(100.0, w.usedPercent))
+        let clampedPace = max(0.0, min(100.0, pace))
+        let usedInt = Int(clampedUsed.rounded())
+        let paceInt = Int(clampedPace.rounded())
         let diff = usedInt - paceInt
-        let usedText = Formatters.percentInt(w.usedPercent)
+
+        if mode == .remaining {
+            let remPaceInt = 100 - paceInt
+            let remText = Formatters.quotaPercentInt(w.usedPercent, mode: .remaining)
+            let remInt: Int = {
+                if clampedUsed >= 100 { return 0 }
+                if clampedUsed > 99 { return 1 }
+                if clampedUsed > 0 && clampedUsed < 0.5 { return 99 }
+                return 100 - usedInt
+            }()
+            let remDiff = remInt - remPaceInt // positive => more remaining than benchmark
+            let benchmarkText = "\(w.label) · 此时应剩 \(remPaceInt)% · 剩余 \(remText)"
+            if remDiff < -2 {
+                let behind = -remDiff
+                let tone: Tone = (behind >= 20 || clampedUsed >= 90) ? .aheadCritical : .ahead
+                return PaceEvaluation(
+                    statusText: "消耗偏快 · 低于基准 \(behind) 个百分点",
+                    benchmarkText: benchmarkText,
+                    tone: tone,
+                    diffInt: behind,
+                    usedInt: usedInt,
+                    paceInt: paceInt
+                )
+            } else if remDiff > 2 {
+                return PaceEvaluation(
+                    statusText: "余量充裕 · 高于基准 \(remDiff) 个百分点",
+                    benchmarkText: benchmarkText,
+                    tone: .under,
+                    diffInt: -remDiff,
+                    usedInt: usedInt,
+                    paceInt: paceInt
+                )
+            } else {
+                return PaceEvaluation(
+                    statusText: "节奏均衡 · 基本持平",
+                    benchmarkText: benchmarkText,
+                    tone: .balanced,
+                    diffInt: -remDiff,
+                    usedInt: usedInt,
+                    paceInt: paceInt
+                )
+            }
+        }
+
+        let usedText = Formatters.quotaPercentInt(w.usedPercent, mode: .used)
         let benchmarkText = "\(w.label) · 此时基准 \(paceInt)% · 已用 \(usedText)"
         if diff > 2 {
-            let tone: Tone = (diff >= 20 || w.usedPercent >= 90) ? .aheadCritical : .ahead
+            let tone: Tone = (diff >= 20 || clampedUsed >= 90) ? .aheadCritical : .ahead
             return PaceEvaluation(
                 statusText: "用量超速 · 高于基准 \(diff) 个百分点",
                 benchmarkText: benchmarkText,
@@ -192,7 +250,7 @@ struct PopoverView: View {
             .zIndex(0)
 
             // Floating pace tick callout bubble (non-interactive so clicks pass straight through)
-            if !uiState.isPinMenuOpen, let paceCallout = activePaceCallout {
+            if !uiState.isPinMenuOpen && !uiState.isSettingsOpen, let paceCallout = activePaceCallout {
                 paceCalloutOverlay(paceCallout)
                     .allowsHitTesting(false)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
@@ -200,7 +258,7 @@ struct PopoverView: View {
             }
 
             // Full-panel transparent click interceptor above base content, strictly below dropdown.
-            if uiState.isPinMenuOpen {
+            if uiState.isPinMenuOpen && !uiState.isSettingsOpen {
                 Color.black.opacity(0.001)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
@@ -286,8 +344,14 @@ struct PopoverView: View {
 
     private var cardsStack: some View {
         VStack(spacing: 10) {
-            quotaCard
-            usageCard
+            if uiState.isSettingsOpen {
+                SettingsView(store: store, uiState: uiState, p: p)
+            } else {
+                quotaCard
+                if store.settings.showLocalStats && !store.visibleAgentLegend.isEmpty {
+                    usageCard
+                }
+            }
         }
         .background(
             GeometryReader { geo in
@@ -304,7 +368,7 @@ struct PopoverView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(p.ink)
@@ -314,68 +378,145 @@ struct PopoverView: View {
                     .frame(width: 14, height: 14)
             }
 
-            Text("AI Usage")
-                .font(.system(size: 13.5, weight: .semibold))
-                .tracking(-0.25)
-                .foregroundStyle(p.ink)
+            if uiState.isSettingsOpen {
+                Text("偏好设置")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(p.ink)
 
-            // Display mode switcher pill; its dropdown is rendered as a top-level ZStack sibling so hit-testing is never clipped or covered.
-            Button {
-                withAnimation(
-                    reduceMotion
-                        ? .easeOut(duration: 0.01)
-                        : .easeOut(duration: uiState.isPinMenuOpen ? 0.11 : 0.16)
-                ) {
-                    uiState.togglePinMenu()
+                Spacer(minLength: 4)
+
+                if store.settings.isCustomizedBeyondDisplayMode {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            store.resetPreferences()
+                        }
+                    } label: {
+                        Text("恢复默认")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.muted)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(p.card)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(p.line, lineWidth: 0.75)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+                    .e2eTarget("settings.reset")
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(pinPillLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .rotationEffect(.degrees(uiState.isPinMenuOpen ? 180 : 0))
-                        .opacity(0.68)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                        uiState.closeSettings()
+                    }
+                } label: {
+                    Text("完成")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.09, green: 0.09, blue: 0.10) : Color.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(p.ink)
+                        )
+                        .contentShape(Rectangle())
                 }
-                .foregroundStyle(uiState.isPinMenuOpen ? p.ink : p.muted)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(uiState.isPinMenuOpen ? p.cardHover : p.card)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(uiState.isPinMenuOpen ? p.lineStrong : p.line, lineWidth: 0.75)
-                )
-            }
-            .buttonStyle(.plain)
-            .background(
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: PillFramePreferenceKey.self,
-                        value: geo.frame(in: .named("popoverRoot"))
+                .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+                .e2eTarget("settings.done")
+            } else {
+                Text("AI Usage")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .tracking(-0.25)
+                    .foregroundStyle(p.ink)
+
+                // Display mode switcher pill; its dropdown is rendered as a top-level ZStack sibling so hit-testing is never clipped or covered.
+                Button {
+                    withAnimation(
+                        reduceMotion
+                            ? .easeOut(duration: 0.01)
+                            : .easeOut(duration: uiState.isPinMenuOpen ? 0.11 : 0.16)
+                    ) {
+                        uiState.togglePinMenu()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(pinPillLabel)
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .rotationEffect(.degrees(uiState.isPinMenuOpen ? 180 : 0))
+                            .opacity(0.68)
+                    }
+                    .foregroundStyle(uiState.isPinMenuOpen ? p.ink : p.muted)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(uiState.isPinMenuOpen ? p.cardHover : p.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(uiState.isPinMenuOpen ? p.lineStrong : p.line, lineWidth: 0.75)
                     )
                 }
-            )
-            .e2eTarget("header.mode_pill")
+                .buttonStyle(.plain)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: PillFramePreferenceKey.self,
+                            value: geo.frame(in: .named("popoverRoot"))
+                        )
+                    }
+                )
+                .e2eTarget("header.mode_pill")
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-            Text(store.payload.updatedHhmm)
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .foregroundStyle(p.subtle)
+                Text(store.payload.updatedHhmm)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(p.subtle)
 
-            refreshMorphButton
+                refreshMorphButton
+                settingsButton
+            }
         }
         .padding(.horizontal, 2)
     }
 
+    private var settingsButton: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                uiState.openSettings()
+            }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(p.card)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(p.line, lineWidth: 0.75)
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
+            }
+            .frame(width: 26, height: 26)
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+        .e2eTarget("header.settings")
+        .help("偏好设置")
+    }
+
     private var pinPillLabel: String {
         let mode = store.payload.displayMode
+        let viewMode = store.settings.quotaViewMode
         if mode == "icon_only" { return "顶栏 · 仅图标" }
         if mode == "auto" { return "顶栏 · 自动" }
         if mode.hasPrefix("pin:") {
@@ -383,7 +524,10 @@ struct PopoverView: View {
             if let q = store.payload.quotas.first(where: { $0.id == id }) {
                 if q.status == "ok",
                    let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
-                    return "顶栏 · \(q.shortTag) \(w.label) \(Formatters.percentInt(w.usedPercent))"
+                    let pctText = Formatters.quotaPercentInt(w.usedPercent, mode: viewMode)
+                    return viewMode == .remaining
+                        ? "顶栏 · \(q.shortTag) 剩 \(pctText)"
+                        : "顶栏 · \(q.shortTag) \(w.label) \(pctText)"
                 }
                 return "顶栏 · \(q.shortTag)"
             }
@@ -428,8 +572,8 @@ struct PopoverView: View {
     }
 
     private var pinMenuDropdown: some View {
-        let availableIds = Set(store.payload.quotas.map { $0.id })
-        let items = QuotaStore.pinItems.filter { availableIds.isEmpty || availableIds.contains($0.id) }
+        let items = store.orderedCatalogQuotas.filter { !$0.isHidden }
+        let viewMode = store.settings.quotaViewMode
 
         return VStack(alignment: .leading, spacing: 1) {
             Text("菜单栏显示")
@@ -461,7 +605,8 @@ struct PopoverView: View {
                         guard let q = q else { return nil }
                         if q.status == "ok",
                            let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
-                            return "\(w.label) \(Formatters.percentInt(w.usedPercent))"
+                            let pctText = Formatters.quotaPercentInt(w.usedPercent, mode: viewMode)
+                            return viewMode == .remaining ? "\(w.label) 剩 \(pctText)" : "\(w.label) \(pctText)"
                         }
                         if q.status == "auth_required" { return "未登录" }
                         return "—"
@@ -529,13 +674,14 @@ struct PopoverView: View {
     // MARK: - Card 1: Subscription Quotas
 
     private var quotaCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let items = store.visibleQuotas
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("订阅额度")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
-                Text("竖线表示已过时间")
+                Text(store.settings.quotaViewMode == .used ? "竖线表示已过时间" : "剩余视图 · 竖线为剩余时间")
                     .font(.system(size: 10))
                     .foregroundStyle(p.subtle)
             }
@@ -543,7 +689,7 @@ struct PopoverView: View {
             .padding(.top, 9)
             .padding(.bottom, 5)
 
-            if store.payload.quotas.isEmpty {
+            if items.isEmpty {
                 VStack(spacing: 6) {
                     ForEach(0..<3, id: \.self) { _ in
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -555,7 +701,7 @@ struct PopoverView: View {
                 .padding(.bottom, 10)
             } else {
                 VStack(spacing: 1) {
-                    ForEach(store.payload.quotas) { q in
+                    ForEach(items) { q in
                         quotaRow(q)
                     }
                 }
@@ -709,12 +855,16 @@ struct PopoverView: View {
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundStyle(p.ink)
                                         .frame(width: 18, alignment: .leading)
-                                    Text(String(format: "已用 %.1f%%", w.usedPercent))
+                                    Text(
+                                        store.settings.quotaViewMode == .used
+                                            ? String(format: "已用 %.1f%%", w.usedPercent)
+                                            : String(format: "剩余 %.1f%%", max(0, 100.0 - w.usedPercent))
+                                    )
                                         .font(.system(size: 10.5))
                                         .monospacedDigit()
                                         .foregroundStyle(p.muted)
                                     if let detail = w.detail, !detail.isEmpty {
-                                        Text("· \(detail)")
+                                        Text(store.settings.quotaViewMode == .remaining ? "· 已用 \(detail)" : "· \(detail)")
                                             .font(.system(size: 10))
                                             .monospacedDigit()
                                             .foregroundStyle(p.subtle)
@@ -759,7 +909,7 @@ struct PopoverView: View {
         guard parts.count == 2,
               let q = store.payload.quotas.first(where: { $0.id == parts[0] }),
               let w = q.windows.first(where: { $0.key == parts[1] }),
-              let eval = PaceEvaluation.evaluate(window: w) else {
+              let eval = PaceEvaluation.evaluate(window: w, mode: store.settings.quotaViewMode) else {
             return nil
         }
         return (eval, anchor)
@@ -849,10 +999,13 @@ struct PopoverView: View {
     }
 
     private func windowGauge(_ w: QuotaWindow, quotaId: String) -> some View {
-        let frac = CGFloat(max(0, min(100, w.usedPercent)) / 100.0)
+        let viewMode = store.settings.quotaViewMode
+        let clampedUsed = max(0.0, min(100.0, w.usedPercent))
+        let displayVal = viewMode == .used ? clampedUsed : (100.0 - clampedUsed)
+        let frac = CGFloat(displayVal / 100.0)
         let paceId = "\(quotaId):\(w.key)"
         let isPaceHovered = uiState.hoveredPaceId == paceId
-        return HStack(spacing: 5) {
+        return HStack(spacing: 4) {
             Text(w.label)
                 .font(.system(size: 10))
                 .foregroundStyle(p.subtle)
@@ -872,7 +1025,9 @@ struct PopoverView: View {
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: frac)
 
                     if let pace = w.pacePercent {
-                        let pf = CGFloat(max(0, min(100, pace)) / 100.0)
+                        let clampedPace = max(0.0, min(100.0, pace))
+                        let paceDisplay = viewMode == .used ? clampedPace : (100.0 - clampedPace)
+                        let pf = CGFloat(paceDisplay / 100.0)
                         let rawX = width * pf
                         let clampedX = max(1, min(width - 1, rawX))
                         let hitW = min(24, max(8, width))
@@ -924,11 +1079,12 @@ struct PopoverView: View {
             }
             .frame(height: 15)
 
-            Text(Formatters.percentInt(w.usedPercent))
+            Text(Formatters.quotaPercentInt(w.usedPercent, mode: viewMode))
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
+                .lineLimit(1)
                 .foregroundStyle(p.quotaTextColor(w.usedPercent))
-                .frame(width: 28, alignment: .trailing)
+                .frame(width: 33, alignment: .trailing)
         }
         .frame(maxWidth: .infinity)
     }
@@ -936,7 +1092,7 @@ struct PopoverView: View {
     // MARK: - Card 2: Local Agent Stats + 7-Day Trend
 
     private var usageCard: some View {
-        let stats = store.payload.stats
+        let stats = store.projectedStats
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("今日用量")
@@ -1130,7 +1286,7 @@ struct PopoverView: View {
                                 .fontWeight(.semibold)
                                 .foregroundStyle(p.lavender)
                                 .contentTransition(reduceMotion ? .identity : .numericText())
-                            if isHovering {
+                            if isHovering && d.sessions >= 0 {
                                 Text("· \(d.sessions) 会话 · 缓存 \(Int(d.cacheHitPercent.rounded()))%")
                                     .foregroundStyle(p.muted)
                             }
@@ -1218,9 +1374,9 @@ struct PopoverView: View {
 
             HStack(spacing: 10) {
                 Spacer()
-                legendDot("Antigravity", color: p.lavenderBar)
-                legendDot("OpenCode", color: p.opencodeBar)
-                legendDot("Codex", color: p.codexBar)
+                ForEach(store.visibleAgentLegend, id: \.id) { ag in
+                    legendDot(ag.name, color: p.agentColor(ag.id))
+                }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)

@@ -260,7 +260,7 @@ private final class E2EPanelHarness {
     ) -> E2EFrameRecord {
         pump(0.06)
         let scheme = currentScheme
-        let summary = StatusBarController.computeMenuBarSummary(payload: store.payload)
+        let summary = StatusBarController.computeMenuBarSummary(payload: store.payload, settings: store.settings)
         let trayIcon = StatusBarController.makeTrayIcon(alert: summary.hasAlert)
         let measuredH = currentHeight
 
@@ -892,6 +892,100 @@ enum E2EHarness {
             file: "INT-012_live_dark.png", outURL: outURL,
             assertionsPassed: liveOk,
             notes: ["live dark mode render"]
+        ))
+
+        // INT-013: In-place Settings view full real-NSEvent workflow (view mode, threshold, refresh, reorder, hide, reset)
+        let s13 = makeFixtureStore(payload: makeHeavyAllAgentsPayload())
+        var checkUpdateFired = false
+        var quitFired = false
+        s13.onCheckUpdateRequested = { checkUpdateFired = true }
+        s13.onQuitRequested = { quitFired = true }
+        let initialAutostart = s13.isAutostartEnabled
+        let h13 = E2EPanelHarness(store: s13, uiState: PopoverUIState(), scheme: .light)
+
+        let openSet = h13.click("header.settings", settle: 0.22)
+        out.append(h13.capture(
+            caseId: "INT-013", label: "settings_light",
+            file: "INT-013_settings_light.png", outURL: outURL,
+            assertionsPassed: openSet.ok && h13.uiState.isSettingsOpen,
+            notes: ["openSettings: \(openSet.reason)"]
+        ))
+        h13.setScheme(.dark)
+        out.append(h13.capture(
+            caseId: "INT-013", label: "settings_dark",
+            file: "INT-013_settings_dark.png", outURL: outURL,
+            assertionsPassed: h13.uiState.isSettingsOpen,
+            notes: ["dark mode settings layout"]
+        ))
+
+        h13.setScheme(.light)
+        let cView = h13.click("settings.view.remaining", settle: 0.12)
+        let cAlert = h13.click("settings.alert.80", settle: 0.12)
+        let cRef = h13.click("settings.refresh.300", settle: 0.12)
+        let cUp1 = h13.click("settings.quota.up.opencode", settle: 0.14)
+        let cUp2 = h13.click("settings.quota.up.opencode", settle: 0.14)
+        let cHideQ = h13.click("settings.quota.toggle.bailian", settle: 0.14)
+        let cHideA = h13.click("settings.agent.toggle.codex", settle: 0.14)
+        let cDownA = h13.click("settings.agent.down.antigravity", settle: 0.14)
+        let cAuto = h13.click("settings.autostart.toggle", settle: 0.12)
+        let cChk = h13.click("settings.check_update", settle: 0.12)
+        let cDone = h13.click("settings.done", settle: 0.22)
+
+        let remSum = StatusBarController.computeMenuBarSummary(payload: s13.payload, settings: s13.settings)
+        let customOk = cView.ok && cAlert.ok && cRef.ok && cUp1.ok && cUp2.ok
+            && cHideQ.ok && cHideA.ok && cDownA.ok && cAuto.ok && cChk.ok && cDone.ok
+            && !h13.uiState.isSettingsOpen
+            && s13.settings.quotaViewMode == .remaining
+            && s13.settings.alertThreshold == 80
+            && s13.settings.refreshIntervalSec == 300
+            && s13.visibleQuotas.count == 5
+            && !s13.visibleQuotas.contains(where: { $0.id == "bailian" })
+            && s13.visibleQuotas[1].id == "opencode"
+            && s13.projectedStats.todayAgents.map(\.id) == ["opencode", "antigravity"]
+            && s13.isAutostartEnabled == !initialAutostart
+            && checkUpdateFired && !quitFired
+            && remSum.title.contains("AGY") && remSum.title.contains("32%")
+
+        out.append(h13.capture(
+            caseId: "INT-013", label: "remaining_custom_order",
+            file: "INT-013_remaining_custom_order.png", outURL: outURL,
+            assertionsPassed: customOk,
+            notes: [
+                "view=\(s13.settings.quotaViewMode.rawValue) alert=\(s13.settings.alertThreshold) ref=\(s13.settings.refreshIntervalSec)",
+                "quotas=\(s13.visibleQuotas.map(\.id).joined(separator: ","))",
+                "agents=\(s13.projectedStats.todayAgents.map(\.id).joined(separator: ","))",
+                "tray='\(remSum.title)' chkUpdate=\(checkUpdateFired) autostartToggled=\(s13.isAutostartEnabled != initialAutostart)"
+            ]
+        ))
+
+        // Remaining-mode pace tick callout check
+        let remClaudeWeekly = s13.payload.quotas[1].windows[1]
+        let remEval = PaceEvaluation.evaluate(window: remClaudeWeekly, mode: .remaining)
+        let remPaceOk = (remEval?.statusText == "余量充裕 · 高于基准 37 个百分点")
+            && (remEval?.benchmarkText == "周 · 此时应剩 60% · 剩余 97%")
+        h13.uiState.hoverPace("agy_claude:weekly")
+        out.append(h13.capture(
+            caseId: "INT-013", label: "remaining_pace_callout",
+            file: "INT-013_remaining_pace_callout.png", outURL: outURL,
+            assertionsPassed: remPaceOk,
+            notes: ["remPace=\(remEval?.statusText ?? "nil") | \(remEval?.benchmarkText ?? "nil")"]
+        ))
+
+        // Reset back to defaults via settings.reset -> settings.done
+        h13.uiState.hoverPace(nil)
+        _ = h13.click("header.settings", settle: 0.18)
+        let cReset = h13.click("settings.reset", settle: 0.14)
+        let cDone2 = h13.click("settings.done", settle: 0.18)
+        let resetOk = cReset.ok && cDone2.ok
+            && !h13.uiState.isSettingsOpen
+            && s13.settings.quotaViewMode == .used
+            && s13.visibleQuotas.count == 6
+            && s13.projectedStats.todayAgents.count == 3
+        out.append(h13.capture(
+            caseId: "INT-013", label: "after_reset_defaults",
+            file: "INT-013_after_reset.png", outURL: outURL,
+            assertionsPassed: resetOk,
+            notes: ["resetOk=\(resetOk) quotas=\(s13.visibleQuotas.count) agents=\(s13.projectedStats.todayAgents.count)"]
         ))
 
         return out

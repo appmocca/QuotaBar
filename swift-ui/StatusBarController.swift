@@ -111,6 +111,12 @@ final class StatusBarController: NSObject {
         store.onManualActivity = { [weak self] in
             self?.updater.recordUserActivity()
         }
+        store.onCheckUpdateRequested = { [weak self] in
+            self?.updater.checkForUpdates(manual: true)
+        }
+        store.onQuitRequested = {
+            NSApp.terminate(nil)
+        }
         updater.isPopoverVisible = { [weak self] in
             self?.isVisible ?? false
         }
@@ -311,10 +317,14 @@ final class StatusBarController: NSObject {
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard let self = self else { return ev }
-            if ev.keyCode == 53 { // Escape: close dropdown first, then popover
+            if ev.keyCode == 53 { // Escape: close dropdown -> settings -> popover
                 if self.uiState.isPinMenuOpen {
                     withAnimation(.easeOut(duration: 0.12)) {
                         self.uiState.isPinMenuOpen = false
+                    }
+                } else if self.uiState.isSettingsOpen {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        self.uiState.closeSettings()
                     }
                 } else {
                     self.hidePopover(reason: .normal)
@@ -336,38 +346,42 @@ final class StatusBarController: NSObject {
         }
     }
 
-    static func computeMenuBarSummary(payload p: AppPayload) -> (hasAlert: Bool, title: String, tooltip: String) {
-        let hasAlert = p.quotas.contains {
-            $0.status == "auth_required" || ($0.maxPercent ?? 0) >= 85
+    static func computeMenuBarSummary(payload p: AppPayload, settings: AppSettings = AppSettings()) -> (hasAlert: Bool, title: String, tooltip: String) {
+        let quotas = QuotaStore.visibleQuotas(from: p.quotas, settings: settings)
+        let threshold = settings.alertThreshold
+        let hasAlert = quotas.contains {
+            $0.status == "auth_required" || (threshold > 0 && ($0.maxPercent ?? 0) >= Double(threshold))
         }
 
         let mode = p.displayMode
+        let viewMode = settings.quotaViewMode
         var title = ""
         if mode == "icon_only" {
             title = ""
-        } else if mode == "auto" {
-            if let worst = p.quotas
+        } else if mode.hasPrefix("pin:"),
+                  let pinned = quotas.first(where: { $0.id == String(mode.dropFirst(4)) }) {
+            if pinned.status == "ok", let pct = pinned.primaryPercent {
+                title = " \(pinned.shortTag) \(Formatters.quotaPercentInt(pct, mode: viewMode))"
+            } else if pinned.status == "auth_required" {
+                title = " \(pinned.shortTag) !"
+            } else {
+                title = " \(pinned.shortTag) —"
+            }
+        } else {
+            if let worst = quotas
                 .filter({ $0.status == "ok" && $0.maxPercent != nil })
                 .max(by: { ($0.maxPercent ?? 0) < ($1.maxPercent ?? 0) }),
                let pct = worst.maxPercent {
-                title = " \(worst.shortTag) \(Formatters.percentInt(pct))"
-            }
-        } else if mode.hasPrefix("pin:") {
-            let id = String(mode.dropFirst(4))
-            if let q = p.quotas.first(where: { $0.id == id }) {
-                if q.status == "ok", let pct = q.primaryPercent {
-                    title = " \(q.shortTag) \(Formatters.percentInt(pct))"
-                } else if q.status == "auth_required" {
-                    title = " \(q.shortTag) !"
-                } else {
-                    title = " \(q.shortTag) —"
-                }
+                title = " \(worst.shortTag) \(Formatters.quotaPercentInt(pct, mode: viewMode))"
             }
         }
 
-        let lines: [String] = p.quotas.compactMap { q in
+        let lines: [String] = quotas.compactMap { q in
             if q.status == "ok" && !q.windows.isEmpty {
-                let ws = q.windows.map { "\($0.label) \(Formatters.percentInt($0.usedPercent))" }.joined(separator: " · ")
+                let ws = q.windows.map {
+                    let pctText = Formatters.quotaPercentInt($0.usedPercent, mode: viewMode)
+                    return viewMode == .remaining ? "\($0.label) 剩 \(pctText)" : "\($0.label) \(pctText)"
+                }.joined(separator: " · ")
                 return "\(q.name)  \(ws)"
             }
             if q.status == "auth_required" {
@@ -381,7 +395,7 @@ final class StatusBarController: NSObject {
 
     private func syncStatusBarUI() {
         guard let button = statusItem.button else { return }
-        let summary = Self.computeMenuBarSummary(payload: store.payload)
+        let summary = Self.computeMenuBarSummary(payload: store.payload, settings: store.settings)
         button.image = summary.hasAlert ? alertIcon : normalIcon
         button.title = summary.title
         button.toolTip = summary.tooltip
@@ -394,6 +408,10 @@ final class StatusBarController: NSObject {
         let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
         refreshItem.target = self
         contextMenu.addItem(refreshItem)
+
+        let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        contextMenu.addItem(settingsItem)
 
         let updateTitle = store.updateNote != nil
             ? (store.updateNote!)
@@ -419,8 +437,7 @@ final class StatusBarController: NSObject {
         iconItem.state = (mode == "icon_only") ? .on : .off
         contextMenu.addItem(iconItem)
 
-        let installedIds = Set(store.payload.quotas.map { $0.id })
-        let availablePins = QuotaStore.pinItems.filter { installedIds.isEmpty || installedIds.contains($0.id) }
+        let availablePins = store.orderedCatalogQuotas.filter { !$0.isHidden }
         if !availablePins.isEmpty {
             contextMenu.addItem(.separator())
             for item in availablePins {
@@ -447,6 +464,13 @@ final class StatusBarController: NSObject {
 
     @objc private func menuRefresh() {
         store.refreshAll(manual: true)
+    }
+
+    @objc private func menuOpenSettings() {
+        if !isVisible {
+            showPopover()
+        }
+        uiState.openSettings()
     }
 
     @objc private func menuCheckUpdate() {

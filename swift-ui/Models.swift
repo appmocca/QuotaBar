@@ -84,11 +84,78 @@ struct LocalStats: Codable, Equatable {
     )
 }
 
-struct AppSettings: Codable, Equatable {
-    var displayMode: String
+enum QuotaViewMode: String, Codable, Equatable {
+    case used = "used"
+    case remaining = "remaining"
+}
 
-    init(displayMode: String = "auto") {
+struct AppSettings: Codable, Equatable {
+    static let defaultQuotaOrder: [String] = [
+        "agy_gemini", "agy_claude", "codex", "opencode", "ark", "bailian"
+    ]
+    static let defaultAgentOrder: [String] = [
+        "antigravity", "opencode", "codex"
+    ]
+    static let allowedAlertThresholds: [Int] = [80, 85, 90, 0]
+    static let allowedRefreshIntervals: [Int] = [60, 180, 300, 600]
+
+    var displayMode: String
+    var quotaViewMode: QuotaViewMode
+    var quotaOrder: [String]
+    var hiddenQuotas: [String]
+    var showLocalStats: Bool
+    var agentOrder: [String]
+    var hiddenAgents: [String]
+    var alertThreshold: Int
+    var refreshIntervalSec: Int
+
+    init(
+        displayMode: String = "auto",
+        quotaViewMode: QuotaViewMode = .used,
+        quotaOrder: [String] = Self.defaultQuotaOrder,
+        hiddenQuotas: [String] = [],
+        showLocalStats: Bool = true,
+        agentOrder: [String] = Self.defaultAgentOrder,
+        hiddenAgents: [String] = [],
+        alertThreshold: Int = 85,
+        refreshIntervalSec: Int = 180
+    ) {
         self.displayMode = displayMode
+        self.quotaViewMode = quotaViewMode
+        self.quotaOrder = quotaOrder
+        self.hiddenQuotas = hiddenQuotas
+        self.showLocalStats = showLocalStats
+        self.agentOrder = agentOrder
+        self.hiddenAgents = hiddenAgents
+        self.alertThreshold = alertThreshold
+        self.refreshIntervalSec = refreshIntervalSec
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.displayMode = try c.decodeIfPresent(String.self, forKey: .displayMode) ?? "auto"
+        let rawViewMode = try c.decodeIfPresent(String.self, forKey: .quotaViewMode) ?? QuotaViewMode.used.rawValue
+        self.quotaViewMode = QuotaViewMode(rawValue: rawViewMode) ?? .used
+        self.quotaOrder = try c.decodeIfPresent([String].self, forKey: .quotaOrder) ?? Self.defaultQuotaOrder
+        self.hiddenQuotas = try c.decodeIfPresent([String].self, forKey: .hiddenQuotas) ?? []
+        self.showLocalStats = try c.decodeIfPresent(Bool.self, forKey: .showLocalStats) ?? true
+        self.agentOrder = try c.decodeIfPresent([String].self, forKey: .agentOrder) ?? Self.defaultAgentOrder
+        self.hiddenAgents = try c.decodeIfPresent([String].self, forKey: .hiddenAgents) ?? []
+        let alert = try c.decodeIfPresent(Int.self, forKey: .alertThreshold) ?? 85
+        self.alertThreshold = Self.allowedAlertThresholds.contains(alert) ? alert : 85
+        let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 180
+        self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 180
+    }
+
+    var isCustomizedBeyondDisplayMode: Bool {
+        quotaViewMode != .used
+            || quotaOrder != Self.defaultQuotaOrder
+            || !hiddenQuotas.isEmpty
+            || !showLocalStats
+            || agentOrder != Self.defaultAgentOrder
+            || !hiddenAgents.isEmpty
+            || alertThreshold != 85
+            || refreshIntervalSec != 180
     }
 }
 
@@ -163,6 +230,24 @@ enum Formatters {
         guard let p = p, p.isFinite else { return "—" }
         if p > 0 && p < 1 { return "<1%" }
         return "\(Int(p.rounded()))%"
+    }
+
+    /// Formats a quota window percentage according to Used vs Remaining view mode,
+    /// keeping integer used + remaining == 100% consistent across all readouts.
+    static func quotaPercentInt(_ usedPercent: Double?, mode: QuotaViewMode) -> String {
+        guard let p = usedPercent, p.isFinite else { return "—" }
+        let clamped = max(0.0, min(100.0, p))
+        switch mode {
+        case .used:
+            if clamped > 0 && clamped < 1 { return "<1%" }
+            return "\(Int(clamped.rounded()))%"
+        case .remaining:
+            let rem = 100.0 - clamped
+            if rem <= 0 { return "0%" }
+            if rem < 1 { return "<1%" }
+            if clamped > 0 && clamped < 0.5 { return "99%" }
+            return "\(100 - Int(clamped.rounded()))%"
+        }
     }
 
     static func countdown(iso: String?, now: Date = Date()) -> String {

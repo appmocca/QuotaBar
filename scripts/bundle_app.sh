@@ -10,7 +10,7 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 APP_DIR="${OUTPUT_APP_DIR:-/Applications/QuotaBar.app}"
 APP_VERSION="${APP_VERSION:-$(awk -F'"' '/^version = / {print $2; exit}' "$PROJ_DIR/Cargo.toml")}"
 if [ -z "$APP_VERSION" ]; then
-  APP_VERSION="0.2.2"
+  APP_VERSION="0.3.0"
 fi
 
 echo "==> [1/4] Building Rust engine (quotabar-core, release)..."
@@ -37,6 +37,7 @@ swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 \
   "$PROJ_DIR/swift-ui/QuotaStore.swift" \
   "$PROJ_DIR/swift-ui/AutoUpdater.swift" \
   "$PROJ_DIR/swift-ui/PopoverView.swift" \
+  "$PROJ_DIR/swift-ui/SettingsView.swift" \
   "$PROJ_DIR/swift-ui/StatusBarController.swift" \
   "$PROJ_DIR/swift-ui/E2EHarness.swift" \
   "$PROJ_DIR/swift-ui/main.swift" \
