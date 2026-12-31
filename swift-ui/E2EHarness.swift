@@ -758,6 +758,74 @@ enum E2EHarness {
             notes: ["tick1=\(tick1) tick2=\(tick2) dormant=\(dormantAfterIdle) woke=\(wokeUp) tick3=\(tick3)"]
         ))
 
+        // INT-014: Bilingual localization (English switch, dropdown, pace callout, Follow System)
+        let s14 = makeFixtureStore(payload: makeStandardPayload(displayMode: "auto"))
+        let h14 = E2EPanelHarness(store: s14, uiState: PopoverUIState(), scheme: .light)
+        let openSet14 = h14.click("header.settings", settle: 0.20)
+        let clickEn = h14.click("settings.lang.en", settle: 0.16)
+        let enOk = openSet14.ok && clickEn.ok && s14.settings.language == .en && s14.resolvedLang == .en
+        out.append(h14.capture(
+            caseId: "INT-014", label: "settings_en_light",
+            file: "INT-014_settings_en_light.png", outURL: outURL,
+            assertionsPassed: enOk,
+            notes: ["clickEn: \(clickEn.reason) lang=\(s14.settings.language.rawValue)"]
+        ))
+        h14.setScheme(.dark)
+        out.append(h14.capture(
+            caseId: "INT-014", label: "settings_en_dark",
+            file: "INT-014_settings_en_dark.png", outURL: outURL,
+            assertionsPassed: s14.resolvedLang == .en,
+            notes: ["dark mode English settings"]
+        ))
+
+        h14.setScheme(.light)
+        let done14 = h14.click("settings.done", settle: 0.20)
+        let catalogNames = Dictionary(uniqueKeysWithValues: s14.orderedCatalogQuotas.map { ($0.id, $0.label) })
+        let namesOk = catalogNames["ark"] == "Volcengine Ark" && catalogNames["bailian"] == "Alibaba Bailian"
+        out.append(h14.capture(
+            caseId: "INT-014", label: "dashboard_en_light",
+            file: "INT-014_dashboard_en_light.png", outURL: outURL,
+            assertionsPassed: done14.ok && !h14.uiState.isSettingsOpen && namesOk,
+            notes: ["ark=\(catalogNames["ark"] ?? "nil") bailian=\(catalogNames["bailian"] ?? "nil")"]
+        ))
+
+        let openDropEn = h14.click("header.mode_pill", settle: 0.18)
+        out.append(h14.capture(
+            caseId: "INT-014", label: "dropdown_en_light",
+            file: "INT-014_dropdown_en_light.png", outURL: outURL,
+            assertionsPassed: openDropEn.ok && h14.uiState.isPinMenuOpen,
+            notes: ["English dropdown width check (232pt)"]
+        ))
+        _ = h14.click("dropdown.auto", settle: 0.14)
+
+        let opcMo = s14.payload.quotas[3].windows[2]
+        let enEval = PaceEvaluation.evaluate(window: opcMo, mode: .used, lang: .en)
+        let enPaceOk = (enEval?.statusText == "Over target · +36 pts")
+            && (enEval?.benchmarkText == "Monthly · Target 28% · Used 64%")
+        h14.uiState.hoverPace("opencode:monthly")
+        out.append(h14.capture(
+            caseId: "INT-014", label: "pace_callout_en",
+            file: "INT-014_pace_callout_en.png", outURL: outURL,
+            assertionsPassed: enPaceOk,
+            notes: ["enPace=\(enEval?.statusText ?? "nil") | \(enEval?.benchmarkText ?? "nil")"]
+        ))
+
+        // Test Follow System dynamically switching between English and Chinese
+        h14.uiState.hoverPace(nil)
+        _ = h14.click("header.settings", settle: 0.18)
+        L10n.systemLangOverrideForTest = .en
+        let clickSys = h14.click("settings.lang.system", settle: 0.12)
+        let sysEnOk = clickSys.ok && s14.settings.language == .system && s14.resolvedLang == .en
+        L10n.systemLangOverrideForTest = .zh
+        let sysZhOk = s14.resolvedLang == .zh
+        L10n.systemLangOverrideForTest = nil
+        out.append(h14.capture(
+            caseId: "INT-014", label: "follow_system_check",
+            file: "INT-014_follow_system.png", outURL: outURL,
+            assertionsPassed: sysEnOk && sysZhOk,
+            notes: ["sysEn=\(sysEnOk) sysZh=\(sysZhOk)"]
+        ))
+
         return out
     }
 

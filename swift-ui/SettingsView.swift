@@ -7,8 +7,10 @@ struct SettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
+    private var lang: ResolvedLang { store.resolvedLang }
+
     private var versionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.1"
     }
 
     var body: some View {
@@ -23,21 +25,52 @@ struct SettingsView: View {
 
     private var displayCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("显示与提醒")
+            Text(L10n.tr(lang, zh: "显示与提醒", en: "Display & Alerts"))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(p.ink)
 
-            settingSegmentedRow(title: "额度视图") {
+            settingSegmentedRow(title: L10n.tr(lang, zh: "界面语言", en: "Language")) {
                 HStack(spacing: 2) {
                     segmentButton(
-                        title: "已用量",
+                        title: L10n.tr(lang, zh: "跟随系统", en: "System"),
+                        selected: store.settings.language == .system,
+                        targetId: "settings.lang.system"
+                    ) {
+                        store.setLanguage(.system)
+                    }
+                    segmentButton(
+                        title: "中文",
+                        selected: store.settings.language == .zh,
+                        targetId: "settings.lang.zh"
+                    ) {
+                        store.setLanguage(.zh)
+                    }
+                    segmentButton(
+                        title: "English",
+                        selected: store.settings.language == .en,
+                        targetId: "settings.lang.en"
+                    ) {
+                        store.setLanguage(.en)
+                    }
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(p.surface)
+                )
+            }
+
+            settingSegmentedRow(title: L10n.tr(lang, zh: "额度视图", en: "Quota View")) {
+                HStack(spacing: 2) {
+                    segmentButton(
+                        title: L10n.tr(lang, zh: "已用量", en: "Used"),
                         selected: store.settings.quotaViewMode == .used,
                         targetId: "settings.view.used"
                     ) {
                         store.setQuotaViewMode(.used)
                     }
                     segmentButton(
-                        title: "剩余量",
+                        title: L10n.tr(lang, zh: "剩余量", en: "Remaining"),
                         selected: store.settings.quotaViewMode == .remaining,
                         targetId: "settings.view.remaining"
                     ) {
@@ -51,9 +84,9 @@ struct SettingsView: View {
                 )
             }
 
-            settingSegmentedRow(title: "已用预警阈值") {
+            settingSegmentedRow(title: L10n.tr(lang, zh: "已用预警阈值", en: "Alert at % Used")) {
                 HStack(spacing: 2) {
-                    ForEach([(80, "80%"), (85, "85%"), (90, "90%"), (0, "关")], id: \.0) { value, label in
+                    ForEach([(80, "80%"), (85, "85%"), (90, "90%"), (0, L10n.tr(lang, zh: "关", en: "Off"))], id: \.0) { value, label in
                         segmentButton(
                             title: label,
                             selected: store.settings.alertThreshold == value,
@@ -70,9 +103,12 @@ struct SettingsView: View {
                 )
             }
 
-            settingSegmentedRow(title: "刷新频率") {
+            settingSegmentedRow(title: L10n.tr(lang, zh: "刷新频率", en: "Refresh")) {
+                let intervals: [(Int, String)] = lang == .en
+                    ? [(60, "1m"), (180, "3m"), (300, "5m"), (600, "10m")]
+                    : [(60, "1分"), (180, "3分"), (300, "5分"), (600, "10分")]
                 HStack(spacing: 2) {
-                    ForEach([(60, "1分"), (180, "3分"), (300, "5分"), (600, "10分")], id: \.0) { sec, label in
+                    ForEach(intervals, id: \.0) { sec, label in
                         segmentButton(
                             title: label,
                             selected: store.settings.refreshIntervalSec == sec,
@@ -102,11 +138,11 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("订阅额度")
+                Text(L10n.tr(lang, zh: "订阅额度", en: "Subscriptions"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
-                Text("隐藏或调整顺序")
+                Text(L10n.tr(lang, zh: "隐藏或调整顺序", en: "Show, hide, or reorder"))
                     .font(.system(size: 10))
                     .foregroundStyle(p.subtle)
             }
@@ -133,7 +169,9 @@ struct SettingsView: View {
                         .disabled(isLastVisible)
                         .opacity(isLastVisible ? 0.35 : 1.0)
                         .e2eTarget("settings.quota.toggle.\(item.id)")
-                        .help(isLastVisible ? "至少保留一项显示" : (item.isHidden ? "显示" : "隐藏"))
+                        .help(isLastVisible
+                            ? L10n.tr(lang, zh: "至少保留一项显示", en: "Keep at least one visible")
+                            : (item.isHidden ? L10n.tr(lang, zh: "显示", en: "Show") : L10n.tr(lang, zh: "隐藏", en: "Hide")))
 
                         Text(item.shortTag)
                             .font(.system(size: 9, weight: .semibold))
@@ -187,7 +225,7 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("本地用量统计")
+                Text(L10n.tr(lang, zh: "本地用量统计", en: "Local Token Stats"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
@@ -221,7 +259,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .e2eTarget("settings.agent.toggle.\(ag.id)")
-                            .help(ag.isHidden ? "显示" : "隐藏")
+                            .help(ag.isHidden ? L10n.tr(lang, zh: "显示", en: "Show") : L10n.tr(lang, zh: "隐藏", en: "Hide"))
 
                             Circle()
                                 .fill(p.agentColor(ag.id))
@@ -264,7 +302,7 @@ struct SettingsView: View {
             divider
 
             HStack(spacing: 8) {
-                Text("开机自动启动")
+                Text(L10n.tr(lang, zh: "开机自动启动", en: "Launch at Login"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(p.ink)
                 Spacer()
@@ -288,10 +326,10 @@ struct SettingsView: View {
                     .monospacedDigit()
                     .foregroundStyle(p.subtle)
                 Spacer()
-                footerActionButton(title: "检查更新", danger: false, targetId: "settings.check_update") {
+                footerActionButton(title: L10n.tr(lang, zh: "检查更新", en: "Check for Updates"), danger: false, targetId: "settings.check_update") {
                     store.requestCheckUpdate()
                 }
-                footerActionButton(title: "退出", danger: true, targetId: "settings.quit") {
+                footerActionButton(title: L10n.tr(lang, zh: "退出", en: "Quit"), danger: true, targetId: "settings.quit") {
                     store.requestQuit()
                 }
             }
@@ -359,7 +397,7 @@ struct SettingsView: View {
             .buttonStyle(.plain)
             .disabled(!canMoveUp)
             .e2eTarget(upTarget)
-            .help("上移")
+            .help(L10n.tr(lang, zh: "上移", en: "Move Up"))
 
             Button(action: onDown) {
                 Image(systemName: "chevron.down")
@@ -371,7 +409,7 @@ struct SettingsView: View {
             .buttonStyle(.plain)
             .disabled(!canMoveDown)
             .e2eTarget(downTarget)
-            .help("下移")
+            .help(L10n.tr(lang, zh: "下移", en: "Move Down"))
         }
     }
 

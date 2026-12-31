@@ -51,6 +51,7 @@ final class AutoUpdater {
 
     var isPopoverVisible: () -> Bool = { false }
     var onStatusNote: ((String?) -> Void)?
+    var langProvider: () -> ResolvedLang = { L10n.detectSystemLang() }
 
     private var hasActiveClickInWindow = true
     private var isDormant = false
@@ -74,7 +75,7 @@ final class AutoUpdater {
     }
 
     var currentVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.1"
     }
 
     init() {
@@ -157,13 +158,15 @@ final class AutoUpdater {
             if !isPopoverVisible() {
                 installStagedUpdateIfReady()
             } else if manual {
-                onStatusNote?("新版本已就绪，关闭浮窗后更新并重启")
+                let l = langProvider()
+                onStatusNote?(L10n.tr(l, zh: "新版本已就绪，关闭浮窗后更新并重启", en: "Update ready — closes popover to restart"))
             }
             return
         }
 
         isChecking = true
         let currentStr = currentVersionString
+        let lang = langProvider()
 
         Task.detached(priority: .utility) { [weak self] in
             defer {
@@ -174,11 +177,11 @@ final class AutoUpdater {
 
             let release: GitHubRelease
             do {
-                release = try await Self.fetchLatestRelease(userAgentVersion: currentStr)
+                release = try await Self.fetchLatestRelease(userAgentVersion: currentStr, lang: lang)
             } catch {
                 if manual {
                     await MainActor.run { [weak self] in
-                        self?.showTransientNote("检查更新失败：\(error.localizedDescription)")
+                        self?.showTransientNote(L10n.tr(lang, zh: "检查更新失败：\(error.localizedDescription)", en: "Update check failed: \(error.localizedDescription)"))
                     }
                 }
                 return
@@ -188,7 +191,7 @@ final class AutoUpdater {
                   let remoteVer = SemVer(release.tagName) else {
                 if manual {
                     await MainActor.run { [weak self] in
-                        self?.showTransientNote("无法解析版本号：\(release.tagName)")
+                        self?.showTransientNote(L10n.tr(lang, zh: "无法解析版本号：\(release.tagName)", en: "Invalid version: \(release.tagName)"))
                     }
                 }
                 return
@@ -197,7 +200,7 @@ final class AutoUpdater {
             guard remoteVer > currentVer else {
                 if manual {
                     await MainActor.run { [weak self] in
-                        self?.showTransientNote("已是最新版本（v\(currentStr)）")
+                        self?.showTransientNote(L10n.tr(lang, zh: "已是最新版本（v\(currentStr)）", en: "Up to date (v\(currentStr))"))
                     }
                 }
                 return
@@ -207,7 +210,7 @@ final class AutoUpdater {
                   let zipURL = URL(string: zipAsset.browserDownloadUrl) else {
                 if manual {
                     await MainActor.run { [weak self] in
-                        self?.showTransientNote("未在 \(release.tagName) 找到安装包")
+                        self?.showTransientNote(L10n.tr(lang, zh: "未在 \(release.tagName) 找到安装包", en: "Missing package in \(release.tagName)"))
                     }
                 }
                 return
@@ -218,7 +221,7 @@ final class AutoUpdater {
                 .flatMap { URL(string: $0.browserDownloadUrl) }
 
             do {
-                let (stageDir, stagedApp) = try await Self.downloadVerifyAndExtract(zipURL: zipURL, shaURL: shaURL)
+                let (stageDir, stagedApp) = try await Self.downloadVerifyAndExtract(zipURL: zipURL, shaURL: shaURL, lang: lang)
                 await MainActor.run { [weak self] in
                     guard let self = self else {
                         try? FileManager.default.removeItem(at: stageDir)
@@ -228,7 +231,8 @@ final class AutoUpdater {
                     self.stagedDirURL = stageDir
                     self.stagedAppURL = stagedApp
                     if self.isPopoverVisible() {
-                        self.onStatusNote?("\(release.tagName) 已就绪，关闭浮窗后更新并重启")
+                        let l = self.langProvider()
+                        self.onStatusNote?(L10n.tr(l, zh: "\(release.tagName) 已就绪，关闭浮窗后更新并重启", en: "\(release.tagName) ready — restarts when closed"))
                     } else {
                         self.installStagedUpdateIfReady()
                     }
@@ -236,22 +240,27 @@ final class AutoUpdater {
             } catch {
                 if manual {
                     await MainActor.run { [weak self] in
-                        self?.showTransientNote("自动升级失败：\(error.localizedDescription)")
+                        self?.showTransientNote(L10n.tr(lang, zh: "自动升级失败：\(error.localizedDescription)", en: "Auto-update failed: \(error.localizedDescription)"))
                     }
                 }
             }
         }
     }
 
-    nonisolated static func fetchLatestRelease(userAgentVersion: String) async throws -> GitHubRelease {
+    nonisolated static func fetchLatestRelease(userAgentVersion: String, lang: ResolvedLang = L10n.detectSystemLang()) async throws -> GitHubRelease {
         var req = URLRequest(url: latestReleaseURL, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("QuotaBar/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            let msg = L10n.tr(
+                lang,
+                zh: "GitHub API 返回异常状态码 HTTP \(code)",
+                en: "GitHub API returned HTTP \(code)"
+            )
             throw NSError(domain: "QuotaBarUpdater", code: code, userInfo: [
-                NSLocalizedDescriptionKey: "GitHub API 返回异常状态码 HTTP \(code)"
+                NSLocalizedDescriptionKey: msg
             ])
         }
         let decoder = JSONDecoder()
@@ -259,7 +268,7 @@ final class AutoUpdater {
         return try decoder.decode(GitHubRelease.self, from: data)
     }
 
-    nonisolated private static func downloadVerifyAndExtract(zipURL: URL, shaURL: URL?) async throws -> (URL, URL) {
+    nonisolated private static func downloadVerifyAndExtract(zipURL: URL, shaURL: URL?, lang: ResolvedLang) async throws -> (URL, URL) {
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory.appendingPathComponent("quotabar-update-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
@@ -274,7 +283,7 @@ final class AutoUpdater {
         let (tmpZip, zipResp) = try await URLSession.shared.download(from: zipURL)
         guard let http = zipResp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw NSError(domain: "QuotaBarUpdater", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "下载更新包失败"
+                NSLocalizedDescriptionKey: L10n.tr(lang, zh: "下载更新包失败", en: "Failed to download update archive")
             ])
         }
         let localZip = stageDir.appendingPathComponent(zipAssetName)
@@ -296,7 +305,7 @@ final class AutoUpdater {
                     let actual = digest.map { String(format: "%02x", $0) }.joined()
                     guard actual == expected else {
                         throw NSError(domain: "QuotaBarUpdater", code: -2, userInfo: [
-                            NSLocalizedDescriptionKey: "更新包 SHA-256 校验不匹配，已中止安装"
+                            NSLocalizedDescriptionKey: L10n.tr(lang, zh: "更新包 SHA-256 校验不匹配，已中止安装", en: "SHA-256 checksum mismatch; update aborted")
                         ])
                     }
                 }
@@ -308,7 +317,7 @@ final class AutoUpdater {
 
         guard runTool("/usr/bin/ditto", ["-x", "-k", localZip.path, extractDir.path]) == 0 else {
             throw NSError(domain: "QuotaBarUpdater", code: -3, userInfo: [
-                NSLocalizedDescriptionKey: "解压更新包失败"
+                NSLocalizedDescriptionKey: L10n.tr(lang, zh: "解压更新包失败", en: "Failed to extract update archive")
             ])
         }
 
@@ -318,7 +327,7 @@ final class AutoUpdater {
         guard fm.isExecutableFile(atPath: uiBin.path),
               fm.isExecutableFile(atPath: coreBin.path) else {
             throw NSError(domain: "QuotaBarUpdater", code: -4, userInfo: [
-                NSLocalizedDescriptionKey: "更新包缺少可执行文件"
+                NSLocalizedDescriptionKey: L10n.tr(lang, zh: "更新包缺少可执行文件", en: "Update package is missing executables")
             ])
         }
 
@@ -326,7 +335,7 @@ final class AutoUpdater {
 
         guard runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path]) == 0 else {
             throw NSError(domain: "QuotaBarUpdater", code: -5, userInfo: [
-                NSLocalizedDescriptionKey: "更新包签名校验未通过"
+                NSLocalizedDescriptionKey: L10n.tr(lang, zh: "更新包签名校验未通过", en: "Update code signature verification failed")
             ])
         }
 
@@ -398,7 +407,7 @@ final class AutoUpdater {
     nonisolated static func dryRunCheck(currentVersionOverride: String?) async -> Int32 {
         let current = currentVersionOverride
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-            ?? "0.3.0"
+            ?? "0.3.1"
         do {
             let rel = try await fetchLatestRelease(userAgentVersion: current)
             guard let curVer = SemVer(current), let remVer = SemVer(rel.tagName) else {

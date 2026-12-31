@@ -198,6 +198,16 @@ final class QuotaStore: ObservableObject {
         persistAndNotify()
     }
 
+    var resolvedLang: ResolvedLang {
+        L10n.resolve(settings.language)
+    }
+
+    func setLanguage(_ lang: AppLanguage) {
+        guard settings.language != lang else { return }
+        settings.language = lang
+        persistAndNotify()
+    }
+
     func setQuotaViewMode(_ mode: QuotaViewMode) {
         guard settings.quotaViewMode != mode else { return }
         settings.quotaViewMode = mode
@@ -347,11 +357,13 @@ final class QuotaStore: ObservableObject {
 
     var orderedCatalogQuotas: [(id: String, label: String, shortTag: String, isHidden: Bool)] {
         let hiddenSet = Set(settings.hiddenQuotas)
+        let lang = resolvedLang
         let byId = Dictionary(uniqueKeysWithValues: payload.quotas.map { ($0.id, $0) })
         let fallbackById = Dictionary(uniqueKeysWithValues: Self.pinItems.map { ($0.id, $0.label) })
         return orderedCatalogQuotaIds.map { id in
             let q = byId[id]
-            let label = q?.name ?? fallbackById[id] ?? id
+            let rawLabel = q?.name ?? fallbackById[id] ?? id
+            let label = L10n.providerName(id: id, fallback: rawLabel, lang: lang)
             let tag = q?.shortTag ?? String(id.prefix(3)).uppercased()
             return (id: id, label: label, shortTag: tag, isHidden: hiddenSet.contains(id))
         }

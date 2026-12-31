@@ -108,6 +108,7 @@ struct AppSettings: Codable, Equatable {
     var hiddenAgents: [String]
     var alertThreshold: Int
     var refreshIntervalSec: Int
+    var language: AppLanguage
 
     init(
         displayMode: String = "auto",
@@ -118,7 +119,8 @@ struct AppSettings: Codable, Equatable {
         agentOrder: [String] = Self.defaultAgentOrder,
         hiddenAgents: [String] = [],
         alertThreshold: Int = 85,
-        refreshIntervalSec: Int = 180
+        refreshIntervalSec: Int = 180,
+        language: AppLanguage = .system
     ) {
         self.displayMode = displayMode
         self.quotaViewMode = quotaViewMode
@@ -129,6 +131,7 @@ struct AppSettings: Codable, Equatable {
         self.hiddenAgents = hiddenAgents
         self.alertThreshold = alertThreshold
         self.refreshIntervalSec = refreshIntervalSec
+        self.language = language
     }
 
     init(from decoder: Decoder) throws {
@@ -145,6 +148,8 @@ struct AppSettings: Codable, Equatable {
         self.alertThreshold = Self.allowedAlertThresholds.contains(alert) ? alert : 85
         let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 180
         self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 180
+        let rawLang = try c.decodeIfPresent(String.self, forKey: .language) ?? AppLanguage.system.rawValue
+        self.language = AppLanguage(rawValue: rawLang) ?? .system
     }
 
     var isCustomizedBeyondDisplayMode: Bool {
@@ -156,6 +161,7 @@ struct AppSettings: Codable, Equatable {
             || !hiddenAgents.isEmpty
             || alertThreshold != 85
             || refreshIntervalSec != 180
+            || language != .system
     }
 }
 
@@ -250,17 +256,26 @@ enum Formatters {
         }
     }
 
-    static func countdown(iso: String?, now: Date = Date()) -> String {
-        guard let iso = iso, !iso.isEmpty else { return "重置时间未知" }
+    static func countdown(iso: String?, now: Date = Date(), lang: ResolvedLang = .zh) -> String {
+        guard let iso = iso, !iso.isEmpty else {
+            return L10n.tr(lang, zh: "重置时间未知", en: "Reset time unknown")
+        }
         guard let target = isoWithFrac.date(from: iso) ?? isoBasic.date(from: iso) else {
-            return "重置时间未知"
+            return L10n.tr(lang, zh: "重置时间未知", en: "Reset time unknown")
         }
         let diff = target.timeIntervalSince(now)
-        if diff <= 0 { return "即将重置" }
+        if diff <= 0 {
+            return L10n.tr(lang, zh: "即将重置", en: "Resetting soon")
+        }
         let totalMin = Int(ceil(diff / 60.0))
         let d = totalMin / 1440
         let h = (totalMin % 1440) / 60
         let m = totalMin % 60
+        if lang == .en {
+            if d > 0 { return h > 0 ? "Resets in \(d)d \(h)h" : "Resets in \(d)d" }
+            if h > 0 { return m > 0 ? "Resets in \(h)h \(m)m" : "Resets in \(h)h" }
+            return "Resets in \(m)m"
+        }
         if d > 0 {
             return h > 0 ? "\(d) 天 \(h) 小时后重置" : "\(d) 天后重置"
         }

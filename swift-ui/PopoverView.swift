@@ -81,13 +81,14 @@ struct PaceEvaluation {
     let usedInt: Int
     let paceInt: Int
 
-    static func evaluate(window w: QuotaWindow, mode: QuotaViewMode = .used) -> PaceEvaluation? {
+    static func evaluate(window w: QuotaWindow, mode: QuotaViewMode = .used, lang: ResolvedLang = .zh) -> PaceEvaluation? {
         guard let pace = w.pacePercent else { return nil }
         let clampedUsed = max(0.0, min(100.0, w.usedPercent))
         let clampedPace = max(0.0, min(100.0, pace))
         let usedInt = Int(clampedUsed.rounded())
         let paceInt = Int(clampedPace.rounded())
         let diff = usedInt - paceInt
+        let wFull = L10n.windowFullLabel(key: w.key, fallback: w.label, lang: lang)
 
         if mode == .remaining {
             let remPaceInt = 100 - paceInt
@@ -99,12 +100,14 @@ struct PaceEvaluation {
                 return 100 - usedInt
             }()
             let remDiff = remInt - remPaceInt // positive => more remaining than benchmark
-            let benchmarkText = "\(w.label) · 此时应剩 \(remPaceInt)% · 剩余 \(remText)"
+            let benchmarkText = lang == .en
+                ? "\(wFull) · Target \(remPaceInt)% left · \(remText) left"
+                : "\(wFull) · 此时应剩 \(remPaceInt)% · 剩余 \(remText)"
             if remDiff < -2 {
                 let behind = -remDiff
                 let tone: Tone = (behind >= 20 || clampedUsed >= 90) ? .aheadCritical : .ahead
                 return PaceEvaluation(
-                    statusText: "消耗偏快 · 低于基准 \(behind) 个百分点",
+                    statusText: L10n.tr(lang, zh: "消耗偏快 · 低于基准 \(behind) 个百分点", en: "Burning fast · \(behind) pts below target"),
                     benchmarkText: benchmarkText,
                     tone: tone,
                     diffInt: behind,
@@ -113,7 +116,7 @@ struct PaceEvaluation {
                 )
             } else if remDiff > 2 {
                 return PaceEvaluation(
-                    statusText: "余量充裕 · 高于基准 \(remDiff) 个百分点",
+                    statusText: L10n.tr(lang, zh: "余量充裕 · 高于基准 \(remDiff) 个百分点", en: "Plenty left · +\(remDiff) pts above target"),
                     benchmarkText: benchmarkText,
                     tone: .under,
                     diffInt: -remDiff,
@@ -122,7 +125,7 @@ struct PaceEvaluation {
                 )
             } else {
                 return PaceEvaluation(
-                    statusText: "节奏均衡 · 基本持平",
+                    statusText: L10n.tr(lang, zh: "节奏均衡 · 基本持平", en: "On pace · Right on target"),
                     benchmarkText: benchmarkText,
                     tone: .balanced,
                     diffInt: -remDiff,
@@ -133,11 +136,13 @@ struct PaceEvaluation {
         }
 
         let usedText = Formatters.quotaPercentInt(w.usedPercent, mode: .used)
-        let benchmarkText = "\(w.label) · 此时基准 \(paceInt)% · 已用 \(usedText)"
+        let benchmarkText = lang == .en
+            ? "\(wFull) · Target \(paceInt)% · Used \(usedText)"
+            : "\(wFull) · 此时基准 \(paceInt)% · 已用 \(usedText)"
         if diff > 2 {
             let tone: Tone = (diff >= 20 || clampedUsed >= 90) ? .aheadCritical : .ahead
             return PaceEvaluation(
-                statusText: "用量超速 · 高于基准 \(diff) 个百分点",
+                statusText: L10n.tr(lang, zh: "用量超速 · 高于基准 \(diff) 个百分点", en: "Over target · +\(diff) pts"),
                 benchmarkText: benchmarkText,
                 tone: tone,
                 diffInt: diff,
@@ -146,7 +151,7 @@ struct PaceEvaluation {
             )
         } else if diff < -2 {
             return PaceEvaluation(
-                statusText: "余量充裕 · 低于基准 \(-diff) 个百分点",
+                statusText: L10n.tr(lang, zh: "余量充裕 · 低于基准 \(-diff) 个百分点", en: "Plenty left · \(-diff) pts under target"),
                 benchmarkText: benchmarkText,
                 tone: .under,
                 diffInt: diff,
@@ -155,7 +160,7 @@ struct PaceEvaluation {
             )
         } else {
             return PaceEvaluation(
-                statusText: "节奏均衡 · 基本持平",
+                statusText: L10n.tr(lang, zh: "节奏均衡 · 基本持平", en: "On pace · Right on target"),
                 benchmarkText: benchmarkText,
                 tone: .balanced,
                 diffInt: diff,
@@ -201,6 +206,7 @@ struct PopoverView: View {
     }
 
     private var p: YosemitePalette { YosemitePalette.forScheme(colorScheme) }
+    private var lang: ResolvedLang { store.resolvedLang }
 
     private var maxCardsScrollHeight: CGFloat {
         let noteReserve: CGFloat = store.updateNote != nil ? 28 : 0
@@ -271,7 +277,7 @@ struct PopoverView: View {
                     .zIndex(40)
 
                 pinMenuDropdown
-                    .padding(.leading, max(12, min(404 - 218 - 12, pillFrame.minX)))
+                    .padding(.leading, max(12, min(404 - 244 - 12, pillFrame.minX)))
                     .padding(.top, max(38, pillFrame.maxY + 5))
                     .transition(
                         reduceMotion
@@ -379,7 +385,7 @@ struct PopoverView: View {
             }
 
             if uiState.isSettingsOpen {
-                Text("偏好设置")
+                Text(L10n.tr(lang, zh: "偏好设置", en: "Preferences"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(p.ink)
@@ -392,7 +398,7 @@ struct PopoverView: View {
                             store.resetPreferences()
                         }
                     } label: {
-                        Text("恢复默认")
+                        Text(L10n.tr(lang, zh: "恢复默认", en: "Reset"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(p.muted)
                             .padding(.horizontal, 8)
@@ -416,7 +422,7 @@ struct PopoverView: View {
                         uiState.closeSettings()
                     }
                 } label: {
-                    Text("完成")
+                    Text(L10n.tr(lang, zh: "完成", en: "Done"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(colorScheme == .dark ? Color(red: 0.09, green: 0.09, blue: 0.10) : Color.white)
                         .padding(.horizontal, 11)
@@ -511,28 +517,30 @@ struct PopoverView: View {
         }
         .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
         .e2eTarget("header.settings")
-        .help("偏好设置")
+        .help(L10n.tr(lang, zh: "偏好设置", en: "Preferences"))
     }
 
     private var pinPillLabel: String {
         let mode = store.payload.displayMode
         let viewMode = store.settings.quotaViewMode
-        if mode == "icon_only" { return "顶栏 · 仅图标" }
-        if mode == "auto" { return "顶栏 · 自动" }
+        if mode == "icon_only" { return L10n.tr(lang, zh: "顶栏 · 仅图标", en: "Bar · Icon Only") }
+        if mode == "auto" { return L10n.tr(lang, zh: "顶栏 · 自动", en: "Bar · Auto") }
         if mode.hasPrefix("pin:") {
             let id = String(mode.dropFirst(4))
             if let q = store.payload.quotas.first(where: { $0.id == id }) {
                 if q.status == "ok",
                    let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
+                    let wShort = L10n.windowShortLabel(key: w.key, fallback: w.label, lang: lang)
                     let pctText = Formatters.quotaPercentInt(w.usedPercent, mode: viewMode)
-                    return viewMode == .remaining
-                        ? "顶栏 · \(q.shortTag) 剩 \(pctText)"
-                        : "顶栏 · \(q.shortTag) \(w.label) \(pctText)"
+                    if viewMode == .remaining {
+                        return lang == .en ? "Bar · \(q.shortTag) \(pctText) left" : "顶栏 · \(q.shortTag) 剩 \(pctText)"
+                    }
+                    return lang == .en ? "Bar · \(q.shortTag) \(wShort) \(pctText)" : "顶栏 · \(q.shortTag) \(wShort) \(pctText)"
                 }
-                return "顶栏 · \(q.shortTag)"
+                return lang == .en ? "Bar · \(q.shortTag)" : "顶栏 · \(q.shortTag)"
             }
         }
-        return "顶栏 · 自动"
+        return L10n.tr(lang, zh: "顶栏 · 自动", en: "Bar · Auto")
     }
 
     private var refreshMorphButton: some View {
@@ -568,7 +576,7 @@ struct PopoverView: View {
         .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
         .disabled(store.refreshState == .loading)
         .e2eTarget("header.refresh")
-        .help("立即刷新")
+        .help(L10n.tr(lang, zh: "立即刷新", en: "Refresh Now"))
     }
 
     private var pinMenuDropdown: some View {
@@ -576,15 +584,15 @@ struct PopoverView: View {
         let viewMode = store.settings.quotaViewMode
 
         return VStack(alignment: .leading, spacing: 1) {
-            Text("菜单栏显示")
+            Text(L10n.tr(lang, zh: "菜单栏显示", en: "Menu Bar Display"))
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(p.subtle)
                 .padding(.horizontal, 8)
                 .padding(.top, 4)
                 .padding(.bottom, 2)
 
-            pinOptionRow(title: "自动 · 最紧迫", trailing: nil, mode: "auto")
-            pinOptionRow(title: "仅图标", trailing: nil, mode: "icon_only")
+            pinOptionRow(title: L10n.tr(lang, zh: "自动 · 最紧迫", en: "Auto · Most Urgent"), trailing: nil, mode: "auto")
+            pinOptionRow(title: L10n.tr(lang, zh: "仅图标", en: "Icon Only"), trailing: nil, mode: "icon_only")
 
             if !items.isEmpty {
                 Rectangle()
@@ -593,7 +601,7 @@ struct PopoverView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
 
-                Text("常驻指定 Agent")
+                Text(L10n.tr(lang, zh: "常驻指定 Agent", en: "Pin Provider"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(p.subtle)
                     .padding(.horizontal, 8)
@@ -605,10 +613,14 @@ struct PopoverView: View {
                         guard let q = q else { return nil }
                         if q.status == "ok",
                            let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
+                            let wShort = L10n.windowShortLabel(key: w.key, fallback: w.label, lang: lang)
                             let pctText = Formatters.quotaPercentInt(w.usedPercent, mode: viewMode)
-                            return viewMode == .remaining ? "\(w.label) 剩 \(pctText)" : "\(w.label) \(pctText)"
+                            if viewMode == .remaining {
+                                return lang == .en ? "\(wShort) \(pctText) left" : "\(wShort) 剩 \(pctText)"
+                            }
+                            return "\(wShort) \(pctText)"
                         }
-                        if q.status == "auth_required" { return "未登录" }
+                        if q.status == "auth_required" { return L10n.tr(lang, zh: "未登录", en: "Signed out") }
                         return "—"
                     }()
                     pinOptionRow(title: item.label, trailing: trailing, mode: "pin:\(item.id)")
@@ -616,7 +628,7 @@ struct PopoverView: View {
             }
         }
         .padding(5)
-        .frame(width: 218)
+        .frame(width: 244)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(p.popoverBg)
@@ -677,13 +689,17 @@ struct PopoverView: View {
         let items = store.visibleQuotas
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("订阅额度")
+                Text(L10n.tr(lang, zh: "订阅额度", en: "Subscriptions"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
-                Text(store.settings.quotaViewMode == .used ? "竖线表示已过时间" : "剩余视图 · 竖线为剩余时间")
-                    .font(.system(size: 10))
-                    .foregroundStyle(p.subtle)
+                Text(
+                    store.settings.quotaViewMode == .used
+                        ? L10n.tr(lang, zh: "竖线表示已过时间", en: "Ticks show elapsed time")
+                        : L10n.tr(lang, zh: "剩余视图 · 竖线为剩余时间", en: "Remaining · Tick marks time left")
+                )
+                .font(.system(size: 10))
+                .foregroundStyle(p.subtle)
             }
             .padding(.horizontal, 12)
             .padding(.top, 9)
@@ -754,7 +770,9 @@ struct PopoverView: View {
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90, reduceMotion: reduceMotion))
                 .e2eTarget("quota.pin.\(q.id)")
-                .help(isPinned ? "取消常驻菜单栏" : "常驻到菜单栏")
+                .help(isPinned
+                    ? L10n.tr(lang, zh: "取消常驻菜单栏", en: "Unpin from Menu Bar")
+                    : L10n.tr(lang, zh: "常驻到菜单栏", en: "Pin to Menu Bar"))
 
                 // Separate sibling expand area (name + bars)
                 Button {
@@ -764,7 +782,7 @@ struct PopoverView: View {
                 } label: {
                     HStack(alignment: q.windows.count > 2 ? .top : .center, spacing: 6) {
                         VStack(alignment: .leading, spacing: 0.5) {
-                            Text(q.name)
+                            Text(L10n.providerName(id: q.id, fallback: q.name, lang: lang))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .tracking(-0.15)
                                 .foregroundStyle(p.ink)
@@ -805,7 +823,7 @@ struct PopoverView: View {
                             }
                         } else {
                             Spacer(minLength: 0)
-                            Text(q.status == "auth_required" ? "登录已失效" : (q.message ?? "暂不可用"))
+                            Text(L10n.quotaMessage(q.message, status: q.status, lang: lang))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(q.status == "auth_required" ? p.muted : p.subtle)
                                 .lineLimit(1)
@@ -822,7 +840,7 @@ struct PopoverView: View {
                         onRequestHide?(.relogin)
                         store.triggerRelogin(id: q.id)
                     } label: {
-                        Text("重登")
+                        Text(L10n.tr(lang, zh: "重登", en: "Sign In"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(p.danger)
                             .padding(.horizontal, 7)
@@ -851,34 +869,36 @@ struct PopoverView: View {
                         if q.status == "ok" && !q.windows.isEmpty {
                             ForEach(q.windows) { w in
                                 HStack(spacing: 6) {
-                                    Text(w.label)
+                                    Text(L10n.windowShortLabel(key: w.key, fallback: w.label, lang: lang))
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundStyle(p.ink)
-                                        .frame(width: 18, alignment: .leading)
+                                        .frame(width: lang == .en ? 22 : 18, alignment: .leading)
                                     Text(
                                         store.settings.quotaViewMode == .used
-                                            ? String(format: "已用 %.1f%%", w.usedPercent)
-                                            : String(format: "剩余 %.1f%%", max(0, 100.0 - w.usedPercent))
+                                            ? (lang == .en ? String(format: "Used %.1f%%", w.usedPercent) : String(format: "已用 %.1f%%", w.usedPercent))
+                                            : (lang == .en ? String(format: "%.1f%% left", max(0, 100.0 - w.usedPercent)) : String(format: "剩余 %.1f%%", max(0, 100.0 - w.usedPercent)))
                                     )
                                         .font(.system(size: 10.5))
                                         .monospacedDigit()
                                         .foregroundStyle(p.muted)
                                     if let detail = w.detail, !detail.isEmpty {
-                                        Text(store.settings.quotaViewMode == .remaining ? "· 已用 \(detail)" : "· \(detail)")
+                                        Text(store.settings.quotaViewMode == .remaining
+                                            ? L10n.tr(lang, zh: "· 已用 \(detail)", en: "· Used \(detail)")
+                                            : "· \(detail)")
                                             .font(.system(size: 10))
                                             .monospacedDigit()
                                             .foregroundStyle(p.subtle)
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 4)
-                                    Text(Formatters.countdown(iso: w.resetAt, now: tl.date))
+                                    Text(Formatters.countdown(iso: w.resetAt, now: tl.date, lang: lang))
                                         .font(.system(size: 10))
                                         .monospacedDigit()
                                         .foregroundStyle(p.muted)
                                 }
                             }
                         } else {
-                            Text(q.message ?? "无详细信息")
+                            Text(L10n.quotaMessage(q.message, status: q.status, lang: lang))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(p.muted)
                         }
@@ -909,7 +929,7 @@ struct PopoverView: View {
         guard parts.count == 2,
               let q = store.payload.quotas.first(where: { $0.id == parts[0] }),
               let w = q.windows.first(where: { $0.key == parts[1] }),
-              let eval = PaceEvaluation.evaluate(window: w, mode: store.settings.quotaViewMode) else {
+              let eval = PaceEvaluation.evaluate(window: w, mode: store.settings.quotaViewMode, lang: lang) else {
             return nil
         }
         return (eval, anchor)
@@ -1006,10 +1026,11 @@ struct PopoverView: View {
         let paceId = "\(quotaId):\(w.key)"
         let isPaceHovered = uiState.hoveredPaceId == paceId
         return HStack(spacing: 4) {
-            Text(w.label)
+            Text(L10n.windowShortLabel(key: w.key, fallback: w.label, lang: lang))
                 .font(.system(size: 10))
                 .foregroundStyle(p.subtle)
-                .frame(width: 14, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: lang == .en ? 17 : 14, alignment: .leading)
 
             GeometryReader { geo in
                 let width = geo.size.width
@@ -1095,14 +1116,16 @@ struct PopoverView: View {
         let stats = store.projectedStats
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("今日用量")
+                Text(L10n.tr(lang, zh: "今日用量", en: "Today's Usage"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
                 Text(
                     stats.todayTotalTokens > 0
-                        ? "共 \(stats.todaySessions) 会话 · 缓存 \(Int(stats.todayCacheHitPercent.rounded()))%"
-                        : "今日暂无本地记录"
+                        ? (lang == .en
+                            ? "\(stats.todaySessions) sessions · \(Int(stats.todayCacheHitPercent.rounded()))% cache"
+                            : "共 \(stats.todaySessions) 会话 · 缓存 \(Int(stats.todayCacheHitPercent.rounded()))%")
+                        : L10n.tr(lang, zh: "今日暂无本地记录", en: "No local usage today")
                 )
                 .font(.system(size: 10))
                 .monospacedDigit()
@@ -1114,10 +1137,10 @@ struct PopoverView: View {
 
             HStack(spacing: 5) {
                 Text("Agent").frame(width: 96, alignment: .leading)
-                Text("总量").frame(width: 48, alignment: .trailing)
-                Text("会话").frame(width: 30, alignment: .trailing)
-                Text("速率").frame(width: 38, alignment: .trailing)
-                Text("缓存").frame(width: 36, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "总量", en: "Total")).frame(width: 48, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "会话", en: "Sess.")).frame(width: 34, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "速率", en: "Pace")).frame(width: 38, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "缓存", en: "Cache")).frame(width: 36, alignment: .trailing)
                 Text("In / Out").frame(maxWidth: .infinity, alignment: .trailing)
             }
             .font(.system(size: 9.5))
@@ -1186,7 +1209,7 @@ struct PopoverView: View {
                     Text(hasData ? "\(a.sessions)" : "—")
                         .font(.system(size: 11))
                         .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
-                        .frame(width: 30, alignment: .trailing)
+                        .frame(width: 34, alignment: .trailing)
 
                     Text(hasData ? paceText : "—")
                         .font(.system(size: 11, weight: paceHigh ? .semibold : .regular))
@@ -1273,13 +1296,13 @@ struct PopoverView: View {
 
         return VStack(spacing: 4) {
             HStack {
-                Text("近 7 日")
+                Text(L10n.tr(lang, zh: "近 7 日", en: "Last 7 Days"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(p.ink)
                 Spacer()
                 if let d = activeDay {
                     HStack(spacing: 4) {
-                        Text(isTodayActive ? "今日" : d.label)
+                        Text(isTodayActive ? L10n.tr(lang, zh: "今日", en: "Today") : d.label)
                             .foregroundStyle(p.muted)
                         if d.totalTokens > 0 {
                             Text(Formatters.tokens(d.totalTokens))
@@ -1287,11 +1310,13 @@ struct PopoverView: View {
                                 .foregroundStyle(p.lavender)
                                 .contentTransition(reduceMotion ? .identity : .numericText())
                             if isHovering && d.sessions >= 0 {
-                                Text("· \(d.sessions) 会话 · 缓存 \(Int(d.cacheHitPercent.rounded()))%")
+                                Text(lang == .en
+                                    ? "· \(d.sessions) sess · \(Int(d.cacheHitPercent.rounded()))% cache"
+                                    : "· \(d.sessions) 会话 · 缓存 \(Int(d.cacheHitPercent.rounded()))%")
                                     .foregroundStyle(p.muted)
                             }
                         } else {
-                            Text("无记录").foregroundStyle(p.subtle)
+                            Text(L10n.tr(lang, zh: "无记录", en: "No activity")).foregroundStyle(p.subtle)
                         }
                     }
                     .font(.system(size: 10.5))

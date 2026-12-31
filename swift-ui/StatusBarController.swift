@@ -30,6 +30,7 @@ final class StatusBarController: NSObject {
 
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
+    private var localeObserver: NSObjectProtocol?
     private var currentHeight: CGFloat = 560
     private var isVisible = false
     private var visibilityGeneration: UInt64 = 0
@@ -123,6 +124,20 @@ final class StatusBarController: NSObject {
         updater.onStatusNote = { [weak self] note in
             self?.store.updateNote = note
         }
+        updater.langProvider = { [weak store] in
+            store?.resolvedLang ?? L10n.detectSystemLang()
+        }
+        localeObserver = NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.store.objectWillChange.send()
+                self.syncStatusBarUI()
+            }
+        }
         syncStatusBarUI()
     }
 
@@ -132,6 +147,9 @@ final class StatusBarController: NSObject {
         }
         if let m = localKeyMonitor {
             NSEvent.removeMonitor(m)
+        }
+        if let obs = localeObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -376,16 +394,22 @@ final class StatusBarController: NSObject {
             }
         }
 
+        let lang = L10n.resolve(settings.language)
         let lines: [String] = quotas.compactMap { q in
+            let pName = L10n.providerName(id: q.id, fallback: q.name, lang: lang)
             if q.status == "ok" && !q.windows.isEmpty {
                 let ws = q.windows.map {
+                    let wLabel = L10n.windowShortLabel(key: $0.key, fallback: $0.label, lang: lang)
                     let pctText = Formatters.quotaPercentInt($0.usedPercent, mode: viewMode)
-                    return viewMode == .remaining ? "\($0.label) 剩 \(pctText)" : "\($0.label) \(pctText)"
+                    if viewMode == .remaining {
+                        return lang == .en ? "\(wLabel) \(pctText) left" : "\(wLabel) 剩 \(pctText)"
+                    }
+                    return "\(wLabel) \(pctText)"
                 }.joined(separator: " · ")
-                return "\(q.name)  \(ws)"
+                return "\(pName)  \(ws)"
             }
             if q.status == "auth_required" {
-                return "\(q.name)  登录已失效"
+                return "\(pName)  \(L10n.tr(lang, zh: "登录已失效", en: "Session expired"))"
             }
             return nil
         }
@@ -404,18 +428,27 @@ final class StatusBarController: NSObject {
     private func rebuildContextMenu() {
         contextMenu.removeAllItems()
         let mode = store.payload.displayMode
+        let lang = store.resolvedLang
 
-        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
+        let refreshItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "立即刷新", en: "Refresh Now"),
+            action: #selector(menuRefresh),
+            keyEquivalent: "r"
+        )
         refreshItem.target = self
         contextMenu.addItem(refreshItem)
 
-        let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "偏好设置…", en: "Preferences…"),
+            action: #selector(menuOpenSettings),
+            keyEquivalent: ","
+        )
         settingsItem.target = self
         contextMenu.addItem(settingsItem)
 
         let updateTitle = store.updateNote != nil
             ? (store.updateNote!)
-            : "检查更新（v\(updater.currentVersionString)）"
+            : L10n.tr(lang, zh: "检查更新（v\(updater.currentVersionString)）", en: "Check for Updates (v\(updater.currentVersionString))")
         let updateItem = NSMenuItem(
             title: updateTitle,
             action: #selector(menuCheckUpdate),
@@ -425,13 +458,21 @@ final class StatusBarController: NSObject {
         contextMenu.addItem(updateItem)
         contextMenu.addItem(.separator())
 
-        let autoItem = NSMenuItem(title: "顶栏 · 自动（最紧迫）", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+        let autoItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "顶栏 · 自动（最紧迫）", en: "Menu Bar · Auto (Most Urgent)"),
+            action: #selector(menuSetMode(_:)),
+            keyEquivalent: ""
+        )
         autoItem.target = self
         autoItem.representedObject = "auto"
         autoItem.state = (mode == "auto") ? .on : .off
         contextMenu.addItem(autoItem)
 
-        let iconItem = NSMenuItem(title: "顶栏 · 仅图标", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+        let iconItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "顶栏 · 仅图标", en: "Menu Bar · Icon Only"),
+            action: #selector(menuSetMode(_:)),
+            keyEquivalent: ""
+        )
         iconItem.target = self
         iconItem.representedObject = "icon_only"
         iconItem.state = (mode == "icon_only") ? .on : .off
@@ -442,7 +483,8 @@ final class StatusBarController: NSObject {
             contextMenu.addItem(.separator())
             for item in availablePins {
                 let key = "pin:\(item.id)"
-                let mi = NSMenuItem(title: "常驻 · \(item.label)", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+                let prefix = L10n.tr(lang, zh: "常驻 · ", en: "Pin · ")
+                let mi = NSMenuItem(title: "\(prefix)\(item.label)", action: #selector(menuSetMode(_:)), keyEquivalent: "")
                 mi.target = self
                 mi.representedObject = key
                 mi.state = (mode == key) ? .on : .off
@@ -452,12 +494,20 @@ final class StatusBarController: NSObject {
 
         contextMenu.addItem(.separator())
 
-        let autoStart = NSMenuItem(title: "开机自动启动", action: #selector(menuToggleAutostart), keyEquivalent: "")
+        let autoStart = NSMenuItem(
+            title: L10n.tr(lang, zh: "开机自动启动", en: "Launch at Login"),
+            action: #selector(menuToggleAutostart),
+            keyEquivalent: ""
+        )
         autoStart.target = self
         autoStart.state = store.isAutostartEnabled ? .on : .off
         contextMenu.addItem(autoStart)
 
-        let quitItem = NSMenuItem(title: "退出 QuotaBar", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(
+            title: L10n.tr(lang, zh: "退出 QuotaBar", en: "Quit QuotaBar"),
+            action: #selector(menuQuit),
+            keyEquivalent: "q"
+        )
         quitItem.target = self
         contextMenu.addItem(quitItem)
     }
