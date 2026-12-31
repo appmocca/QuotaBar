@@ -1,0 +1,1085 @@
+import SwiftUI
+
+@MainActor
+final class PopoverUIState: ObservableObject {
+    @Published var expandedQuotaId: String? = nil
+    @Published var expandedAgentId: String? = nil
+    @Published var hoveredDayIdx: Int? = nil
+    @Published var hoveredQuotaId: String? = nil
+    @Published var hoveredAgentId: String? = nil
+    @Published var isPinMenuOpen = false
+
+    func resetTransient() {
+        isPinMenuOpen = false
+        hoveredDayIdx = nil
+        hoveredQuotaId = nil
+        hoveredAgentId = nil
+    }
+
+    func togglePinMenu() {
+        isPinMenuOpen.toggle()
+    }
+
+    func selectDisplayMode(_ mode: String, store: QuotaStore) {
+        store.setDisplayMode(mode)
+        isPinMenuOpen = false
+    }
+
+    func toggleRowPin(_ quotaId: String, store: QuotaStore) {
+        let next = store.payload.displayMode == "pin:\(quotaId)" ? "auto" : "pin:\(quotaId)"
+        store.setDisplayMode(next)
+    }
+
+    func toggleQuotaExpand(_ quotaId: String) {
+        expandedQuotaId = expandedQuotaId == quotaId ? nil : quotaId
+    }
+
+    func toggleAgentExpand(_ agentId: String, hasModels: Bool) {
+        guard hasModels else { return }
+        expandedAgentId = expandedAgentId == agentId ? nil : agentId
+    }
+
+    func hoverDay(_ idx: Int?) {
+        hoveredDayIdx = idx
+    }
+
+    func hoverQuota(_ id: String?) {
+        hoveredQuotaId = id
+    }
+}
+
+struct PopoverView: View {
+    @ObservedObject var store: QuotaStore
+    @ObservedObject var uiState: PopoverUIState
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var maxContentHeight: CGFloat = 720
+    var onHeightChange: ((CGFloat) -> Void)? = nil
+    var onRequestHide: ((PopoverDismissReason) -> Void)? = nil
+
+    @State private var checkProgress: CGFloat = 1
+    @State private var cardsNaturalHeight: CGFloat = 520
+    @Namespace private var chartNS
+
+    init(
+        store: QuotaStore,
+        uiState: PopoverUIState? = nil,
+        maxContentHeight: CGFloat = 720,
+        onHeightChange: ((CGFloat) -> Void)? = nil,
+        onRequestHide: ((PopoverDismissReason) -> Void)? = nil
+    ) {
+        self.store = store
+        self._uiState = ObservedObject(wrappedValue: uiState ?? PopoverUIState())
+        self.maxContentHeight = maxContentHeight
+        self.onHeightChange = onHeightChange
+        self.onRequestHide = onRequestHide
+    }
+
+    private var p: YosemitePalette { YosemitePalette.forScheme(colorScheme) }
+
+    private var maxCardsScrollHeight: CGFloat {
+        let noteReserve: CGFloat = store.updateNote != nil ? 28 : 0
+        // header (26) + paddings (25) + gaps (10..20)
+        let chrome: CGFloat = 62 + noteReserve
+        return max(220, maxContentHeight - chrome)
+    }
+
+    private var needsScroll: Bool {
+        cardsNaturalHeight > maxCardsScrollHeight + 1
+    }
+
+    private var drawerAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.01) : .easeOut(duration: 0.21)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 10) {
+                headerBar
+                    .zIndex(60)
+
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        cardsStack
+                    }
+                    .frame(height: maxCardsScrollHeight)
+                } else {
+                    cardsStack
+                }
+
+                if let note = store.updateNote {
+                    Text(note)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(p.muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 1)
+                        .padding(.bottom, 1)
+                        .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+            .frame(width: 404)
+
+            // Full-panel transparent click interceptor when dropdown is open (no dark scrim, zero bleed clicks).
+            if uiState.isPinMenuOpen {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.01) : .easeOut(duration: 0.11)) {
+                            uiState.isPinMenuOpen = false
+                        }
+                    }
+                    .zIndex(40)
+            }
+        }
+        .frame(width: 404)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(p.paper)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(p.outerBorder, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [p.outerRimTop, .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        ),
+                        lineWidth: 0.75
+                    )
+                    .padding(0.75)
+            }
+        )
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: PopoverHeightKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(PopoverHeightKey.self) { height in
+            if height > 120 {
+                onHeightChange?(min(maxContentHeight, height))
+            }
+        }
+        .onChange(of: store.refreshState) { _, next in
+            if next == .done {
+                if reduceMotion {
+                    checkProgress = 1
+                } else {
+                    checkProgress = 0
+                    withAnimation(.easeOut(duration: 0.20).delay(0.03)) {
+                        checkProgress = 1
+                    }
+                }
+            } else {
+                checkProgress = 1
+            }
+        }
+    }
+
+    private var cardsStack: some View {
+        VStack(spacing: 10) {
+            quotaCard
+            usageCard
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: CardsHeightKey.self, value: geo.size.height)
+            }
+        )
+        .onPreferenceChange(CardsHeightKey.self) { h in
+            if h > 100 {
+                cardsNaturalHeight = h
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(p.ink)
+                    .frame(width: 22, height: 22)
+                BrandBarsShape()
+                    .fill(colorScheme == .dark ? Color(red: 0.09, green: 0.09, blue: 0.10) : Color.white)
+                    .frame(width: 14, height: 14)
+            }
+
+            Text("AI Usage")
+                .font(.system(size: 13.5, weight: .semibold))
+                .tracking(-0.25)
+                .foregroundStyle(p.ink)
+
+            // Display mode switcher pill anchored cleanly with its dropdown
+            Button {
+                withAnimation(
+                    reduceMotion
+                        ? .easeOut(duration: 0.01)
+                        : .easeOut(duration: uiState.isPinMenuOpen ? 0.11 : 0.16)
+                ) {
+                    uiState.togglePinMenu()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(pinPillLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .rotationEffect(.degrees(uiState.isPinMenuOpen ? 180 : 0))
+                        .opacity(0.68)
+                }
+                .foregroundStyle(uiState.isPinMenuOpen ? p.ink : p.muted)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(uiState.isPinMenuOpen ? p.cardHover : p.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(uiState.isPinMenuOpen ? p.lineStrong : p.line, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .overlay(alignment: .topLeading) {
+                if uiState.isPinMenuOpen {
+                    pinMenuDropdown
+                        .padding(.top, 29)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .asymmetric(
+                                    insertion: .scale(scale: 0.98, anchor: .topLeading).combined(with: .opacity),
+                                    removal: .opacity
+                                )
+                        )
+                        .zIndex(70)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Text(store.payload.updatedHhmm)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(p.subtle)
+
+            refreshMorphButton
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var pinPillLabel: String {
+        let mode = store.payload.displayMode
+        if mode == "icon_only" { return "顶栏 · 仅图标" }
+        if mode == "auto" { return "顶栏 · 自动" }
+        if mode.hasPrefix("pin:") {
+            let id = String(mode.dropFirst(4))
+            if let q = store.payload.quotas.first(where: { $0.id == id }) {
+                if q.status == "ok",
+                   let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
+                    return "顶栏 · \(q.shortTag) \(w.label) \(Formatters.percentInt(w.usedPercent))"
+                }
+                return "顶栏 · \(q.shortTag)"
+            }
+        }
+        return "顶栏 · 自动"
+    }
+
+    private var refreshMorphButton: some View {
+        Button {
+            store.refreshAll(manual: true)
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(store.refreshState == .done ? p.okSoft : p.card)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(p.line, lineWidth: 0.75)
+
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .opacity(store.refreshState == .idle ? 1 : 0)
+                    .scaleEffect(store.refreshState == .idle ? 1 : 0.85)
+
+                LoadingSpinnerArc(color: p.ink, isLoading: store.refreshState == .loading)
+                    .frame(width: 26, height: 26)
+                    .opacity(store.refreshState == .loading ? 1 : 0)
+                    .scaleEffect(store.refreshState == .loading ? 1 : 0.85)
+
+                CheckmarkShape()
+                    .trim(from: 0, to: store.refreshState == .done ? max(checkProgress, 0.001) : 0)
+                    .stroke(p.ok, style: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round))
+                    .frame(width: 12, height: 12)
+                    .opacity(store.refreshState == .done ? 1 : 0)
+            }
+            .frame(width: 26, height: 26)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: store.refreshState)
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+        .disabled(store.refreshState == .loading)
+        .help("立即刷新")
+    }
+
+    private var pinMenuDropdown: some View {
+        let availableIds = Set(store.payload.quotas.map { $0.id })
+        let items = QuotaStore.pinItems.filter { availableIds.isEmpty || availableIds.contains($0.id) }
+
+        return VStack(alignment: .leading, spacing: 1) {
+            Text("菜单栏显示")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(p.subtle)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+
+            pinOptionRow(title: "自动 · 最紧迫", trailing: nil, mode: "auto")
+            pinOptionRow(title: "仅图标", trailing: nil, mode: "icon_only")
+
+            if !items.isEmpty {
+                Rectangle()
+                    .fill(p.line)
+                    .frame(height: 0.75)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+
+                Text("常驻指定 Agent")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(p.subtle)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+
+                ForEach(items, id: \.id) { item in
+                    let q = store.payload.quotas.first(where: { $0.id == item.id })
+                    let trailing: String? = {
+                        guard let q = q else { return nil }
+                        if q.status == "ok",
+                           let w = q.windows.first(where: { $0.key == "5h" }) ?? q.windows.first {
+                            return "\(w.label) \(Formatters.percentInt(w.usedPercent))"
+                        }
+                        if q.status == "auth_required" { return "未登录" }
+                        return "—"
+                    }()
+                    pinOptionRow(title: item.label, trailing: trailing, mode: "pin:\(item.id)")
+                }
+            }
+        }
+        .padding(5)
+        .frame(width: 218)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.popoverBg)
+                .shadow(color: p.popoverShadow, radius: 13, x: 0, y: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(p.lineStrong, lineWidth: 0.75)
+        )
+    }
+
+    private func pinOptionRow(title: String, trailing: String?, mode: String) -> some View {
+        let selected = store.payload.displayMode == mode
+        return Button {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.01) : .easeOut(duration: 0.11)) {
+                uiState.selectDisplayMode(mode, store: store)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: selected ? .medium : .regular))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if let trailing = trailing {
+                    Text(trailing)
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(p.subtle)
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p.lavender)
+                    .opacity(selected ? 1 : 0)
+                    .frame(width: 12)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 27)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? p.surface : Color.clear)
+            )
+        }
+        .buttonStyle(HoverRowButtonStyle(hoverColor: p.glide, cornerRadius: 8))
+    }
+
+    // MARK: - Card 1: Subscription Quotas
+
+    private var quotaCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("订阅额度")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                Text("竖线表示已过时间")
+                    .font(.system(size: 10))
+                    .foregroundStyle(p.subtle)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 5)
+
+            if store.payload.quotas.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(p.surface)
+                            .frame(height: 28)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            } else {
+                VStack(spacing: 1) {
+                    ForEach(store.payload.quotas) { q in
+                        quotaRow(q)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 6)
+            }
+        }
+        .background(cardBackground)
+    }
+
+    private func normalizedPlanText(name: String, plan: String?) -> String? {
+        guard let raw = plan?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if name.lowercased().hasSuffix(" \(raw.lowercased())") || name.lowercased() == raw.lowercased() {
+            return nil
+        }
+        return raw
+    }
+
+    private func quotaRow(_ q: QuotaEntry) -> some View {
+        let isPinned = store.payload.displayMode == "pin:\(q.id)"
+        let isExpanded = uiState.expandedQuotaId == q.id
+        let isHovered = uiState.hoveredQuotaId == q.id
+        let displayPlan = normalizedPlanText(name: q.name, plan: q.plan)
+
+        return VStack(spacing: 0) {
+            HStack(alignment: q.windows.count > 2 ? .top : .center, spacing: 2) {
+                // Dedicated sibling pin button with generous 22x24pt hit target
+                Button {
+                    uiState.toggleRowPin(q.id, store: store)
+                } label: {
+                    ZStack {
+                        if isPinned {
+                            PinIconShape()
+                                .fill(p.lavender)
+                            PinStemShape()
+                                .stroke(p.lavender, style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+                        } else {
+                            PinIconShape()
+                                .stroke(p.subtle, style: StrokeStyle(lineWidth: 1.15, lineJoin: .round))
+                            PinStemShape()
+                                .stroke(p.subtle, style: StrokeStyle(lineWidth: 1.15, lineCap: .round))
+                        }
+                    }
+                    .frame(width: 11, height: 11)
+                    .frame(width: 22, height: 24)
+                    .opacity(isPinned ? 1.0 : (isHovered ? 0.85 : 0.48))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90, reduceMotion: reduceMotion))
+                .help(isPinned ? "取消常驻菜单栏" : "常驻到菜单栏")
+
+                // Separate sibling expand area (name + bars)
+                Button {
+                    withAnimation(drawerAnimation) {
+                        uiState.toggleQuotaExpand(q.id)
+                    }
+                } label: {
+                    HStack(alignment: q.windows.count > 2 ? .top : .center, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 0.5) {
+                            Text(q.name)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .tracking(-0.15)
+                                .foregroundStyle(p.ink)
+                                .lineLimit(1)
+                            if let plan = displayPlan {
+                                Text(plan)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(p.subtle)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: 118, alignment: .leading)
+                        .padding(.top, q.windows.count > 2 ? 1 : 0)
+
+                        if q.status == "ok" && !q.windows.isEmpty {
+                            if q.windows.count <= 2 {
+                                HStack(spacing: 8) {
+                                    ForEach(q.windows) { w in
+                                        windowGauge(w)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                VStack(spacing: 5) {
+                                    HStack(spacing: 8) {
+                                        ForEach(Array(q.windows.prefix(2))) { w in
+                                            windowGauge(w)
+                                        }
+                                    }
+                                    HStack(spacing: 8) {
+                                        ForEach(Array(q.windows.dropFirst(2))) { w in
+                                            windowGauge(w)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 1)
+                            }
+                        } else {
+                            Spacer(minLength: 0)
+                            Text(q.status == "auth_required" ? "登录已失效" : (q.message ?? "暂不可用"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(q.status == "auth_required" ? p.muted : p.subtle)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                // Separate sibling relogin button (never nested inside row expand tap)
+                if q.status == "auth_required" && q.reloginSupported {
+                    Button {
+                        onRequestHide?(.relogin)
+                        store.triggerRelogin(id: q.id)
+                    } label: {
+                        Text("重登")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(p.danger)
+                            .padding(.horizontal, 7)
+                            .frame(height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(p.dangerSoft)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(p.dangerBorder, lineWidth: 0.75)
+                            )
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.96, reduceMotion: reduceMotion))
+                    .padding(.leading, 6)
+                }
+            }
+            .padding(.leading, 3)
+            .padding(.trailing, 7)
+            .padding(.vertical, 5)
+
+            if isExpanded {
+                TimelineView(.periodic(from: Date(), by: 60.0)) { tl in
+                    VStack(alignment: .leading, spacing: 3) {
+                        if q.status == "ok" && !q.windows.isEmpty {
+                            ForEach(q.windows) { w in
+                                HStack(spacing: 6) {
+                                    Text(w.label)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(p.ink)
+                                        .frame(width: 18, alignment: .leading)
+                                    Text(String(format: "已用 %.1f%%", w.usedPercent))
+                                        .font(.system(size: 10.5))
+                                        .monospacedDigit()
+                                        .foregroundStyle(p.muted)
+                                    if let detail = w.detail, !detail.isEmpty {
+                                        Text("· \(detail)")
+                                            .font(.system(size: 10))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.subtle)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text(Formatters.countdown(iso: w.resetAt, now: tl.date))
+                                        .font(.system(size: 10))
+                                        .monospacedDigit()
+                                        .foregroundStyle(p.muted)
+                                }
+                            }
+                        } else {
+                            Text(q.message ?? "无详细信息")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(p.muted)
+                        }
+                    }
+                    .padding(.leading, 27)
+                    .padding(.trailing, 8)
+                    .padding(.bottom, 7)
+                }
+                .clipped()
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isHovered ? p.glide : Color.clear)
+        )
+        .onHover { hovering in
+            uiState.hoverQuota(hovering ? q.id : (uiState.hoveredQuotaId == q.id ? nil : uiState.hoveredQuotaId))
+        }
+    }
+
+    private func windowGauge(_ w: QuotaWindow) -> some View {
+        let frac = CGFloat(max(0, min(100, w.usedPercent)) / 100.0)
+        return HStack(spacing: 5) {
+            Text(w.label)
+                .font(.system(size: 10))
+                .foregroundStyle(p.subtle)
+                .frame(width: 14, alignment: .leading)
+
+            GeometryReader { geo in
+                let width = geo.size.width
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(p.track)
+                        .frame(height: 6)
+
+                    Capsule()
+                        .fill(p.quotaBarColor(w.usedPercent))
+                        .frame(width: frac > 0 ? max(1, width * frac) : 0, height: 6)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: frac)
+
+                    if let pace = w.pacePercent {
+                        let pf = CGFloat(max(0, min(100, pace)) / 100.0)
+                        let rawX = width * pf
+                        let clampedX = max(1, min(width - 1, rawX))
+                        // Subtle card-colored halo keeps tick legible even across lavender fill
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                .fill(p.card)
+                                .frame(width: 2.5, height: 10)
+                            RoundedRectangle(cornerRadius: 0.5, style: .continuous)
+                                .fill(p.paceTick)
+                                .frame(width: 1, height: 10)
+                        }
+                        .offset(x: clampedX - 1.25)
+                    }
+                }
+                .frame(height: 10)
+                .frame(maxHeight: .infinity)
+            }
+            .frame(height: 12)
+
+            Text(Formatters.percentInt(w.usedPercent))
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(p.quotaTextColor(w.usedPercent))
+                .frame(width: 28, alignment: .trailing)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Card 2: Local Agent Stats + 7-Day Trend
+
+    private var usageCard: some View {
+        let stats = store.payload.stats
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("今日用量")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                Text(
+                    stats.todayTotalTokens > 0
+                        ? "共 \(stats.todaySessions) 会话 · 缓存 \(Int(stats.todayCacheHitPercent.rounded()))%"
+                        : "今日暂无本地记录"
+                )
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundStyle(p.subtle)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 5)
+
+            HStack(spacing: 5) {
+                Text("Agent").frame(width: 96, alignment: .leading)
+                Text("总量").frame(width: 48, alignment: .trailing)
+                Text("会话").frame(width: 30, alignment: .trailing)
+                Text("速率").frame(width: 38, alignment: .trailing)
+                Text("缓存").frame(width: 36, alignment: .trailing)
+                Text("In / Out").frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .font(.system(size: 9.5))
+            .foregroundStyle(p.subtle)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 3)
+
+            VStack(spacing: 1) {
+                ForEach(stats.todayAgents) { a in
+                    agentRow(a)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 6)
+
+            Rectangle()
+                .fill(p.line)
+                .frame(height: 0.75)
+                .padding(.horizontal, 12)
+
+            trendSection(stats.days)
+        }
+        .background(cardBackground)
+    }
+
+    private func agentRow(_ a: AgentUsageRow) -> some View {
+        let hasData = a.totalTokens > 0
+        let canExpand = hasData && !a.models.isEmpty
+        let isExpanded = canExpand && uiState.expandedAgentId == a.id
+        let isHovered = uiState.hoveredAgentId == a.id
+        let paceText = a.paceMultiplier.map { String(format: "%.1fx", $0) } ?? "—"
+        let paceHigh = (a.paceMultiplier ?? 0) >= 1.5
+        let modelPcts = Formatters.roundedPercentages(a.models.map { $0.sharePercent })
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(p.agentColor(a.id))
+                        .frame(width: 6, height: 6)
+                        .opacity(hasData ? 1 : 0.40)
+                    Text(a.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(hasData ? p.ink : p.subtle)
+                        .lineLimit(1)
+                    if canExpand {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(p.subtle)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    }
+                }
+                .frame(width: 96, alignment: .leading)
+
+                Text(hasData ? Formatters.tokens(a.totalTokens) : "—")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(hasData ? p.ink : p.subtle.opacity(0.65))
+                    .frame(width: 48, alignment: .trailing)
+
+                Text(hasData ? "\(a.sessions)" : "—")
+                    .font(.system(size: 11))
+                    .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
+                    .frame(width: 30, alignment: .trailing)
+
+                Text(hasData ? paceText : "—")
+                    .font(.system(size: 11, weight: paceHigh ? .semibold : .regular))
+                    .foregroundStyle(paceHigh ? p.amber : (hasData ? p.muted : p.subtle.opacity(0.65)))
+                    .frame(width: 38, alignment: .trailing)
+
+                Text(hasData ? "\(Int(a.cacheHitPercent.rounded()))%" : "—")
+                    .font(.system(size: 11))
+                    .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
+                    .frame(width: 36, alignment: .trailing)
+
+                Text(hasData ? Formatters.shortIO(input: a.inputTokens, output: a.outputTokens) : "—")
+                    .font(.system(size: 10))
+                    .foregroundStyle(hasData ? p.subtle : p.subtle.opacity(0.65))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .lineLimit(1)
+            }
+            .monospacedDigit()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard canExpand else { return }
+                withAnimation(drawerAnimation) {
+                    uiState.toggleAgentExpand(a.id, hasModels: canExpand)
+                }
+            }
+
+            if isExpanded {
+                VStack(spacing: 4) {
+                    ForEach(Array(a.models.enumerated()), id: \.element.id) { idx, m in
+                        let pctDisplay = idx < modelPcts.count ? modelPcts[idx] : Int(m.sharePercent.rounded())
+                        HStack(spacing: 6) {
+                            Text(m.model)
+                                .font(.system(size: 10))
+                                .foregroundStyle(p.muted)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            GeometryReader { geo in
+                                let f = CGFloat(max(0, min(1.0, m.sharePercent / 100.0)))
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(p.track)
+                                    Capsule()
+                                        .fill(p.agentColor(a.id))
+                                        .frame(width: f > 0 ? max(1, geo.size.width * f) : 0)
+                                }
+                            }
+                            .frame(width: 52, height: 4)
+
+                            Text(Formatters.tokens(m.totalTokens))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .frame(width: 42, alignment: .trailing)
+
+                            Text("\(pctDisplay)%")
+                                .font(.system(size: 10))
+                                .foregroundStyle(p.subtle)
+                                .frame(width: 30, alignment: .trailing)
+                        }
+                        .monospacedDigit()
+                    }
+                }
+                .padding(.leading, 19)
+                .padding(.trailing, 8)
+                .padding(.bottom, 6)
+                .clipped()
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(canExpand && isHovered ? p.glide : Color.clear)
+        )
+        .onHover { hovering in
+            uiState.hoveredAgentId = hovering ? a.id : (uiState.hoveredAgentId == a.id ? nil : uiState.hoveredAgentId)
+        }
+    }
+
+    private func trendSection(_ days: [DailyUsageBar]) -> some View {
+        let maxTok = max(1.0, days.map { Double($0.totalTokens) }.max() ?? 1.0)
+        let isHovering = uiState.hoveredDayIdx != nil
+        let activeIdx = uiState.hoveredDayIdx ?? (days.isEmpty ? nil : days.count - 1)
+        let activeDay = activeIdx.flatMap { days.indices.contains($0) ? days[$0] : nil }
+        let isTodayActive = activeIdx != nil && activeIdx == days.count - 1
+
+        return VStack(spacing: 4) {
+            HStack {
+                Text("近 7 日")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                if let d = activeDay {
+                    HStack(spacing: 4) {
+                        Text(isTodayActive ? "今日" : d.label)
+                            .foregroundStyle(p.muted)
+                        if d.totalTokens > 0 {
+                            Text(Formatters.tokens(d.totalTokens))
+                                .fontWeight(.semibold)
+                                .foregroundStyle(p.lavender)
+                                .contentTransition(reduceMotion ? .identity : .numericText())
+                            if isHovering {
+                                Text("· \(d.sessions) 会话 · 缓存 \(Int(d.cacheHitPercent.rounded()))%")
+                                    .foregroundStyle(p.muted)
+                            }
+                        } else {
+                            Text("无记录").foregroundStyle(p.subtle)
+                        }
+                    }
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            // Chart-level continuous hover eliminates cross-column nil flicker back to Today
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(Array(days.enumerated()), id: \.element.id) { idx, d in
+                        let isHighlighted = activeIdx == idx
+                        let barH: CGFloat = d.totalTokens > 0
+                            ? max(4, CGFloat(Double(d.totalTokens) / maxTok) * 48.0)
+                            : 3
+
+                        VStack(spacing: 4) {
+                            ZStack(alignment: .bottom) {
+                                Color.clear.frame(height: 50)
+                                if d.totalTokens > 0 {
+                                    VStack(spacing: 0) {
+                                        ForEach(d.agents.reversed()) { seg in
+                                            let ratio = Double(seg.totalTokens) / Double(max(1, d.totalTokens))
+                                            Rectangle()
+                                                .fill(p.agentColor(seg.id))
+                                                .frame(height: max(1, barH * CGFloat(ratio)))
+                                        }
+                                    }
+                                    .frame(width: 24, height: barH)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(p.track)
+                                        .frame(width: 24, height: 3)
+                                }
+                            }
+                            Text(d.label)
+                                .font(.system(size: 9.5, weight: isHighlighted ? .semibold : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(isHighlighted ? p.ink : p.subtle)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                        .background(
+                            ZStack {
+                                if uiState.hoveredDayIdx == idx {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(p.glide)
+                                        .matchedGeometryEffect(id: "dayGlide", in: chartNS)
+                                }
+                            }
+                        )
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    guard !days.isEmpty else { return }
+                    switch phase {
+                    case .active(let loc):
+                        let colW = max(1, geo.size.width / CGFloat(days.count))
+                        let idx = max(0, min(days.count - 1, Int(loc.x / colW)))
+                        if uiState.hoveredDayIdx != idx {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.11)) {
+                                uiState.hoverDay(idx)
+                            }
+                        }
+                    case .ended:
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.11)) {
+                            uiState.hoverDay(nil)
+                        }
+                    }
+                }
+            }
+            .frame(height: 74)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 2)
+
+            HStack(spacing: 10) {
+                Spacer()
+                legendDot("Antigravity", color: p.lavenderBar)
+                legendDot("OpenCode", color: p.opencodeBar)
+                legendDot("Codex", color: p.codexBar)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func legendDot(_ title: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 5.5, height: 5.5)
+            Text(title)
+                .font(.system(size: 9.5))
+                .foregroundStyle(p.subtle)
+        }
+    }
+
+    private var cardBackground: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(p.card)
+                .shadow(color: p.cardShadow, radius: 2, x: 0, y: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(p.line, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [p.cardRimTop, .clear],
+                        startPoint: .top,
+                        endPoint: .center
+                    ),
+                    lineWidth: 0.75
+                )
+                .padding(0.75)
+        }
+    }
+}
+
+private struct LoadingSpinnerArc: View {
+    let color: Color
+    let isLoading: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isLoading)) { timeline in
+            Canvas { ctx, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let radius: CGFloat = 5.5
+                let period: Double = 0.72
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let startDeg = (t.truncatingRemainder(dividingBy: period) / period) * 360.0
+                var path = Path()
+                path.addArc(
+                    center: center,
+                    radius: radius,
+                    startAngle: .degrees(startDeg),
+                    endAngle: .degrees(startDeg + 250.0),
+                    clockwise: false
+                )
+                ctx.stroke(
+                    path,
+                    with: .color(color),
+                    style: StrokeStyle(lineWidth: 1.7, lineCap: .round)
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct PopoverHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct CardsHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
+private struct PressScaleStyle: ButtonStyle {
+    let scale: CGFloat
+    let reduceMotion: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(!reduceMotion && configuration.isPressed ? scale : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct HoverRowButtonStyle: ButtonStyle {
+    let hoverColor: Color
+    let cornerRadius: CGFloat
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(configuration.isPressed ? hoverColor.opacity(1.4) : (hovering ? hoverColor : .clear))
+            )
+            .onHover { hovering = $0 }
+    }
+}

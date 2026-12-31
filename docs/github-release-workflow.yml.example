@@ -1,0 +1,35 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and package QuotaBar (arm64)
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/quotabar-target
+          RELEASE_OUT_DIR: ${{ runner.temp }}/quotabar-release
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APP_VERSION="$VERSION" ./scripts/package_release.sh
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ runner.temp }}/quotabar-release/QuotaBar-macos-arm64.zip
+            ${{ runner.temp }}/quotabar-release/QuotaBar-macos-arm64.zip.sha256
+          generate_release_notes: true

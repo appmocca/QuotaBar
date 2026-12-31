@@ -1,0 +1,489 @@
+import AppKit
+import SwiftUI
+
+final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+enum PopoverDismissReason {
+    case normal
+    case relogin
+    case contextMenu
+}
+
+@MainActor
+final class StatusBarController: NSObject {
+    private let store: QuotaStore
+    private let updater: AutoUpdater
+    private let uiState: PopoverUIState
+    private let statusItem: NSStatusItem
+    private let panel: NonActivatingPanel
+    private let hostingView: NSHostingView<PopoverView>
+    private let normalIcon: NSImage
+    private let alertIcon: NSImage
+    private let contextMenu = NSMenu()
+
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var currentHeight: CGFloat = 560
+    private var isVisible = false
+    private var visibilityGeneration: UInt64 = 0
+
+    init(store: QuotaStore, updater: AutoUpdater) {
+        self.store = store
+        self.updater = updater
+        self.uiState = PopoverUIState()
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.normalIcon = Self.makeTrayIcon(alert: false)
+        self.alertIcon = Self.makeTrayIcon(alert: true)
+
+        let rect = NSRect(x: 0, y: 0, width: 404, height: 560)
+        self.panel = NonActivatingPanel(
+            contentRect: rect,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+
+        let placeholder = PopoverView(store: store, uiState: uiState)
+        self.hostingView = NSHostingView(rootView: placeholder)
+
+        super.init()
+
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isMovableByWindowBackground = false
+        panel.hidesOnDeactivate = false
+
+        let fx = NSVisualEffectView(frame: rect)
+        fx.material = .popover
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.wantsLayer = true
+        fx.layer?.cornerRadius = 18
+        fx.layer?.cornerCurve = .continuous
+        fx.layer?.masksToBounds = true
+        fx.autoresizingMask = [.width, .height]
+
+        hostingView.frame = fx.bounds
+        hostingView.autoresizingMask = [.width, .height]
+        fx.addSubview(hostingView)
+        panel.contentView = fx
+
+        hostingView.rootView = PopoverView(
+            store: store,
+            uiState: uiState,
+            maxContentHeight: 680,
+            onHeightChange: { [weak self] h in
+                self?.updatePanelHeight(h)
+            },
+            onRequestHide: { [weak self] reason in
+                self?.hidePopover(reason: reason)
+            }
+        )
+
+        if let button = statusItem.button {
+            button.imagePosition = .imageLeading
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        }
+
+        store.onUpdate = { [weak self] in
+            self?.syncStatusBarUI()
+        }
+        store.onManualActivity = { [weak self] in
+            self?.updater.recordUserActivity()
+        }
+        updater.isPopoverVisible = { [weak self] in
+            self?.isVisible ?? false
+        }
+        updater.onStatusNote = { [weak self] note in
+            self?.store.updateNote = note
+        }
+        syncStatusBarUI()
+    }
+
+    deinit {
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+        }
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+        }
+    }
+
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        updater.recordUserActivity()
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        let isRight = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
+        if isRight {
+            hidePopover(reason: .contextMenu)
+            rebuildContextMenu()
+            statusItem.menu = contextMenu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func togglePopover() {
+        if isVisible {
+            hidePopover(reason: .normal)
+        } else {
+            showPopover()
+        }
+    }
+
+    private func maxAvailableHeight(btnRectOnScreen: NSRect?, screen: NSScreen?) -> CGFloat {
+        guard let screen = screen else { return 680 }
+        let topAnchor = btnRectOnScreen.map { $0.minY - 6 } ?? (screen.visibleFrame.maxY - 6)
+        return max(300, floor(topAnchor - screen.visibleFrame.minY - 8))
+    }
+
+    private func showPopover() {
+        guard let button = statusItem.button,
+              let btnWindow = button.window else { return }
+
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
+        store.onPopoverOpened()
+        uiState.resetTransient()
+
+        let btnRectOnScreen = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let screen = btnWindow.screen ?? NSScreen.main
+        let maxH = maxAvailableHeight(btnRectOnScreen: btnRectOnScreen, screen: screen)
+
+        hostingView.rootView = PopoverView(
+            store: store,
+            uiState: uiState,
+            maxContentHeight: maxH,
+            onHeightChange: { [weak self] h in
+                self?.updatePanelHeight(h)
+            },
+            onRequestHide: { [weak self] reason in
+                self?.hidePopover(reason: reason)
+            }
+        )
+        hostingView.layoutSubtreeIfNeeded()
+
+        let panelW: CGFloat = 404
+        let fitH = hostingView.fittingSize.height
+        let targetH = max(300, min(maxH, fitH > 120 ? ceil(fitH) : currentHeight))
+        currentHeight = targetH
+
+        var originX = btnRectOnScreen.midX - panelW / 2
+        let originY = btnRectOnScreen.minY - 6 - targetH
+
+        if let visible = screen?.visibleFrame {
+            let minX = visible.minX + 8
+            let maxX = visible.maxX - panelW - 8
+            if maxX >= minX {
+                originX = max(minX, min(originX, maxX))
+            }
+        }
+
+        panel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: targetH), display: true)
+        if !isVisible {
+            panel.alphaValue = 0
+        }
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        isVisible = true
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.01 : 0.16
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+            panel.animator().alphaValue = 1
+        }
+
+        installMonitors()
+        _ = gen
+    }
+
+    private func hidePopover(reason: PopoverDismissReason) {
+        guard isVisible else { return }
+        isVisible = false
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
+        removeMonitors()
+        uiState.resetTransient()
+
+        let finalize: () -> Void = { [weak self] in
+            guard let self = self, self.visibilityGeneration == gen else { return }
+            self.panel.orderOut(nil)
+            if reason == .normal {
+                self.updater.installStagedUpdateIfReady()
+            }
+        }
+
+        if reason == .relogin || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.alphaValue = 0
+            finalize()
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.10
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            Task { @MainActor in
+                finalize()
+            }
+        })
+    }
+
+    /// Top-anchored smooth resize so expanding accordions grow downward away from the menu bar.
+    private func updatePanelHeight(_ newHeight: CGFloat) {
+        let screen = panel.screen ?? NSScreen.main
+        let btnRect = statusItem.button.flatMap { btn in
+            btn.window?.convertToScreen(btn.convert(btn.bounds, to: nil))
+        }
+        let maxH = maxAvailableHeight(btnRectOnScreen: btnRect, screen: screen)
+        let clamped = max(300, min(maxH, ceil(newHeight)))
+        guard abs(clamped - currentHeight) >= 1 else { return }
+        currentHeight = clamped
+
+        var frame = panel.frame
+        let topY = frame.maxY
+        frame.size.height = clamped
+        frame.origin.y = topY - clamped
+
+        guard isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            panel.setFrame(frame, display: isVisible)
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.21
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+            panel.animator().setFrame(frame, display: true)
+        }
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isVisible else { return }
+                let mouseLoc = NSEvent.mouseLocation
+                if let btnWin = self.statusItem.button?.window {
+                    let btnRect = btnWin.convertToScreen(self.statusItem.button?.bounds ?? .zero)
+                    if btnRect.contains(mouseLoc) {
+                        return
+                    }
+                }
+                if !self.panel.frame.contains(mouseLoc) {
+                    self.hidePopover(reason: .normal)
+                }
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self = self else { return ev }
+            if ev.keyCode == 53 { // Escape: close dropdown first, then popover
+                if self.uiState.isPinMenuOpen {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        self.uiState.isPinMenuOpen = false
+                    }
+                } else {
+                    self.hidePopover(reason: .normal)
+                }
+                return nil
+            }
+            return ev
+        }
+    }
+
+    private func removeMonitors() {
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+            globalClickMonitor = nil
+        }
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyMonitor = nil
+        }
+    }
+
+    static func computeMenuBarSummary(payload p: AppPayload) -> (hasAlert: Bool, title: String, tooltip: String) {
+        let hasAlert = p.quotas.contains {
+            $0.status == "auth_required" || ($0.maxPercent ?? 0) >= 85
+        }
+
+        let mode = p.displayMode
+        var title = ""
+        if mode == "icon_only" {
+            title = ""
+        } else if mode == "auto" {
+            if let worst = p.quotas
+                .filter({ $0.status == "ok" && $0.maxPercent != nil })
+                .max(by: { ($0.maxPercent ?? 0) < ($1.maxPercent ?? 0) }),
+               let pct = worst.maxPercent {
+                title = " \(worst.shortTag) \(Formatters.percentInt(pct))"
+            }
+        } else if mode.hasPrefix("pin:") {
+            let id = String(mode.dropFirst(4))
+            if let q = p.quotas.first(where: { $0.id == id }) {
+                if q.status == "ok", let pct = q.primaryPercent {
+                    title = " \(q.shortTag) \(Formatters.percentInt(pct))"
+                } else if q.status == "auth_required" {
+                    title = " \(q.shortTag) !"
+                } else {
+                    title = " \(q.shortTag) —"
+                }
+            }
+        }
+
+        let lines: [String] = p.quotas.compactMap { q in
+            if q.status == "ok" && !q.windows.isEmpty {
+                let ws = q.windows.map { "\($0.label) \(Formatters.percentInt($0.usedPercent))" }.joined(separator: " · ")
+                return "\(q.name)  \(ws)"
+            }
+            if q.status == "auth_required" {
+                return "\(q.name)  登录已失效"
+            }
+            return nil
+        }
+        let tooltip = lines.isEmpty ? "QuotaBar" : lines.joined(separator: "\n")
+        return (hasAlert, title, tooltip)
+    }
+
+    private func syncStatusBarUI() {
+        guard let button = statusItem.button else { return }
+        let summary = Self.computeMenuBarSummary(payload: store.payload)
+        button.image = summary.hasAlert ? alertIcon : normalIcon
+        button.title = summary.title
+        button.toolTip = summary.tooltip
+    }
+
+    private func rebuildContextMenu() {
+        contextMenu.removeAllItems()
+        let mode = store.payload.displayMode
+
+        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        contextMenu.addItem(refreshItem)
+
+        let updateTitle = store.updateNote != nil
+            ? (store.updateNote!)
+            : "检查更新（v\(updater.currentVersionString)）"
+        let updateItem = NSMenuItem(
+            title: updateTitle,
+            action: #selector(menuCheckUpdate),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        contextMenu.addItem(updateItem)
+        contextMenu.addItem(.separator())
+
+        let autoItem = NSMenuItem(title: "顶栏 · 自动（最紧迫）", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.representedObject = "auto"
+        autoItem.state = (mode == "auto") ? .on : .off
+        contextMenu.addItem(autoItem)
+
+        let iconItem = NSMenuItem(title: "顶栏 · 仅图标", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+        iconItem.target = self
+        iconItem.representedObject = "icon_only"
+        iconItem.state = (mode == "icon_only") ? .on : .off
+        contextMenu.addItem(iconItem)
+
+        let installedIds = Set(store.payload.quotas.map { $0.id })
+        let availablePins = QuotaStore.pinItems.filter { installedIds.isEmpty || installedIds.contains($0.id) }
+        if !availablePins.isEmpty {
+            contextMenu.addItem(.separator())
+            for item in availablePins {
+                let key = "pin:\(item.id)"
+                let mi = NSMenuItem(title: "常驻 · \(item.label)", action: #selector(menuSetMode(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = key
+                mi.state = (mode == key) ? .on : .off
+                contextMenu.addItem(mi)
+            }
+        }
+
+        contextMenu.addItem(.separator())
+
+        let autoStart = NSMenuItem(title: "开机自动启动", action: #selector(menuToggleAutostart), keyEquivalent: "")
+        autoStart.target = self
+        autoStart.state = store.isAutostartEnabled ? .on : .off
+        contextMenu.addItem(autoStart)
+
+        let quitItem = NSMenuItem(title: "退出 QuotaBar", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        contextMenu.addItem(quitItem)
+    }
+
+    @objc private func menuRefresh() {
+        store.refreshAll(manual: true)
+    }
+
+    @objc private func menuCheckUpdate() {
+        updater.checkForUpdates(manual: true)
+    }
+
+    @objc private func menuSetMode(_ sender: NSMenuItem) {
+        if let mode = sender.representedObject as? String {
+            store.setDisplayMode(mode)
+        }
+    }
+
+    @objc private func menuToggleAutostart() {
+        store.toggleAutostart()
+    }
+
+    @objc private func menuQuit() {
+        NSApp.terminate(nil)
+    }
+
+    /// Vector monochrome template menu bar icon (18x18pt @2x Retina).
+    static func makeTrayIcon(alert: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            let boxRect = rect.insetBy(dx: 2.25, dy: 2.25)
+            let boxPath = NSBezierPath(roundedRect: boxRect, xRadius: 3.8, yRadius: 3.8)
+            boxPath.lineWidth = 1.25
+            boxPath.stroke()
+
+            let barW: CGFloat = 1.85
+            let specs: [(CGFloat, CGFloat)] = [
+                (5.9, 5.2),
+                (9.0, 8.2),
+                (12.1, 6.4),
+            ]
+            for (cx, h) in specs {
+                let bRect = NSRect(x: cx - barW / 2, y: 4.8, width: barW, height: h)
+                let bp = NSBezierPath(roundedRect: bRect, xRadius: barW / 2, yRadius: barW / 2)
+                bp.fill()
+            }
+
+            // Concentric cutout + solid dot in top-right corner for unmistakable alert readability.
+            if alert {
+                let center = CGPoint(x: 14.3, y: 14.3)
+                let cutR: CGFloat = 3.6
+                let dotR: CGFloat = 2.2
+                NSGraphicsContext.current?.cgContext.setBlendMode(.clear)
+                NSBezierPath(ovalIn: NSRect(x: center.x - cutR, y: center.y - cutR, width: cutR * 2, height: cutR * 2)).fill()
+                NSGraphicsContext.current?.cgContext.setBlendMode(.normal)
+                NSBezierPath(ovalIn: NSRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2)).fill()
+            }
+
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+}
