@@ -335,7 +335,7 @@ final class StatusBarController: NSObject {
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard let self = self else { return ev }
-            if ev.keyCode == 53 { // Escape: close dropdown -> settings -> popover
+            if ev.keyCode == 53 { // Escape: close dropdown -> settings -> historical day selection -> popover
                 if self.uiState.isPinMenuOpen {
                     withAnimation(.easeOut(duration: 0.12)) {
                         self.uiState.isPinMenuOpen = false
@@ -343,6 +343,10 @@ final class StatusBarController: NSObject {
                 } else if self.uiState.isSettingsOpen {
                     withAnimation(.easeOut(duration: 0.14)) {
                         self.uiState.closeSettings()
+                    }
+                } else if self.uiState.selectedDayKey != nil {
+                    withAnimation(.easeOut(duration: 0.13)) {
+                        self.uiState.clearSelectedDay()
                     }
                 } else {
                     self.hidePopover(reason: .normal)

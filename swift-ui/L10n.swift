@@ -46,6 +46,33 @@ enum L10n {
         }
     }
 
+    static func agentName(id: String, fallback: String, lang: ResolvedLang) -> String {
+        switch id {
+        case "antigravity":
+            return "Antigravity"
+        case "opencode":
+            return "OpenCode"
+        case "codex":
+            return "Codex"
+        case "ark":
+            return lang == .zh ? "火山方舟" : "Volcengine Ark"
+        case "bailian":
+            return lang == .zh ? "阿里云百炼" : "Alibaba Bailian"
+        case "local":
+            return lang == .zh ? "本地模型" : "Local Models"
+        case "anthropic":
+            return "Anthropic"
+        case "openai":
+            return "OpenAI"
+        case "deepseek":
+            return "DeepSeek"
+        case "openrouter":
+            return "OpenRouter"
+        default:
+            return fallback
+        }
+    }
+
     static func windowShortLabel(key: String, fallback: String, lang: ResolvedLang) -> String {
         switch key {
         case "5h": return "5h"

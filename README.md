@@ -3,10 +3,12 @@
 轻量、克制的 macOS 原生菜单栏 AI 配额与本机 Token 统计工具。
 
 采用 **Swift 原生 UI（`AppKit` + `SwiftUI`，零 WebView）+ Rust 按需采集引擎（`quotabar-core`，用完即退）**：
-- 应用体积仅 **~6 MB**
-- 常驻物理内存（`Physical footprint`）仅 **~35 MB**，空闲 CPU **0.0%**
+- 应用体积仅 **~8 MB**
+- 常驻物理内存（`Physical footprint`）约 **35–42 MB**，空闲 CPU **0.0%**
 - `quotabar-core` 每次采集完立即退出，后台零常驻内存占用
 - **零二次登录维护**：直接复用本机已有 CLI / SQLite / Keychain 活跃态
+
+更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
   <img src="docs/preview-light.png" width="420" alt="QuotaBar Light Mode" />
@@ -24,13 +26,18 @@ curl -fsSL https://raw.githubusercontent.com/appmocca/QuotaBar/main/install.sh |
 ## 核心特性
 
 - **多平台订阅额度一览**：自动探测本机已安装的 **Antigravity**（`Gemini` / `Claude` 主账号）、**OpenAI Codex**、**OpenCode Go**、**火山方舟 Ark**、**阿里云百炼 Bailian**（未安装的平台自动隐藏，不报红错）。
-- **时间进度刻度线 `|`**：直观对比窗口消耗百分比与时间流逝进度，点击任意行展开精确重置倒计时与明细。
-- **本机 Agent 用量与近 7 日趋势**：本地聚合 `Antigravity`、`OpenCode`、`Codex` 日志（零网络请求、已修正 Codex 缓存 Token 不重复计入总量），支持展开分模型占比与 7 日悬停跟手柱状图。
-- **菜单栏自由切换**：支持 **`自动 · 最紧迫`**、**`仅图标`**（异常或 `≥ 85%` 带提醒角标）或 **常驻指定 Agent**（实时显示百分比）。
+- **时间进度刻度线 `|` 与双视图切换**：悬停竖线即可查看此时基准、实际消耗及超速 / 充裕 / 均衡差值；支持在偏好设置中切换 **已用量 / 剩余量** 视图，点击任意行展开精确重置倒计时与明细。
+- **本机用量按真实底层提供商拆分**：本地聚合 `Antigravity`、`OpenCode`、`Codex` 日志（零网络请求、已修正 Codex 缓存 Token 不重复计入总量）。OpenCode（`opencode.db`）会结合 `~/.config/opencode/opencode.json` 的 `provider.<id>.options.baseURL` 自动按域名归属至**阿里云百炼**、**火山方舟**、**本地模型**等；`Google AI`（`google-ai-plan` / `googleapis.com` 等）自动并入 `Antigravity`。
+- **点击近 7 日柱状图看单日明细**：点击任意柱子即可在上方表格原位切换查看当天各提供商消耗、会话数、**占比（`Share`）**、缓存率、`In / Out` 与分模型展开明细；切换日期时柱状图垂直位置保持静止。
+- **克制的刷新策略**：
+  - 点开状态栏采用 **90 秒冷却**（从首次点击开始计时，窗口内多次点击不重复刷新）；
+  - 后台默认 **30 分钟**静默刷新（偏好设置可选 `5分 / 10分 / 30分`），并在系统休眠唤醒后自动补刷。
+- **偏好设置与国际化**：右上角齿轮进入原位设置，支持订阅与 Agent 的排序/隐藏、预警阈值、静默刷新频率、开机自启，以及 **中文 / English / 跟随系统** 语言切换。
+- **菜单栏自由切换**：支持 **`自动 · 最紧迫`**、**`仅图标`**（异常或达预警阈值时带提醒角标）或 **常驻指定 Agent**（实时显示百分比）。
 - **活跃触发式静默自动升级**：
   - 应用运行后每 **1 小时**检查一次 GitHub 最新 Release——**仅在过去 1 小时内有点击查看状态栏时才会请求网络**；
   - 若 1 小时内没有任何点击，自动进入休眠不再 fetch，直到你下次点击状态栏后再重新开始 1 小时计时；
-  - 发现新版本后后台静默下载、SHA-256 与签名校验，并在浮窗关闭状态下完成原子替换并静默重启（右键菜单也支持随时手动 `检查更新`）。
+  - 发现新版本后后台静默下载、SHA-256 与签名校验，并在浮窗关闭状态下完成原子替换并静默重启（右键菜单或设置内也支持随时手动 `检查更新`）。
 
 ## 系统要求
 
@@ -57,11 +64,17 @@ open -a /Applications/QuotaBar.app
 ./scripts/package_release.sh
 ```
 
-推送形如 `v0.2.1` 的 tag 后，GitHub Actions 会自动编译、打包并发布新的 Release。
+推送形如 `v0.3.2` 的 tag 后，GitHub Actions 会自动编译、打包并发布新的 Release。
 
-## E2E 自动化测试与截图验收
+## 测试与截图验收
 
-内置进程内零抢鼠标的 12 组交互 E2E 测试（`INT-001`..`INT-012`）与三分片并发蜂群脚本：
+Rust 单元测试：
+
+```bash
+CARGO_TARGET_DIR="$HOME/.cache/quotabar-target" cargo test
+```
+
+内置进程内零抢鼠标的 15 组交互 E2E 测试（`INT-001`..`INT-015`）与三分片并发蜂群脚本：
 
 ```bash
 python3 ./scripts/run_e2e_swarm.py --out-dir /tmp/quotabar-e2e

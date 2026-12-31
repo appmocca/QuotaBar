@@ -10,7 +10,7 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 APP_DIR="${OUTPUT_APP_DIR:-/Applications/QuotaBar.app}"
 APP_VERSION="${APP_VERSION:-$(awk -F'"' '/^version = / {print $2; exit}' "$PROJ_DIR/Cargo.toml")}"
 if [ -z "$APP_VERSION" ]; then
-  APP_VERSION="0.3.1"
+  APP_VERSION="0.3.2"
 fi
 
 echo "==> [1/4] Building Rust engine (quotabar-core, release)..."

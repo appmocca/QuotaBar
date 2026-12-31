@@ -21,6 +21,12 @@ struct YosemitePalette {
     let lavenderSoft: Color
     let opencodeBar: Color
     let codexBar: Color
+    let arkBar: Color
+    let bailianBar: Color
+    let localBar: Color
+    let anthropicBar: Color
+    let openaiBar: Color
+    let otherAgentBar: Color
     let track: Color
     let paceTick: Color
     let amber: Color
@@ -57,6 +63,12 @@ struct YosemitePalette {
                 lavenderSoft: Color(red: 0.706, green: 0.608, blue: 1.0).opacity(0.16),
                 opencodeBar: Color(red: 0.545, green: 0.580, blue: 0.651),
                 codexBar: Color(red: 0.831, green: 0.831, blue: 0.847),
+                arkBar: Color(red: 0.365, green: 0.620, blue: 0.980),
+                bailianBar: Color(red: 0.955, green: 0.575, blue: 0.305),
+                localBar: Color(red: 0.285, green: 0.765, blue: 0.635),
+                anthropicBar: Color(red: 0.875, green: 0.565, blue: 0.490),
+                openaiBar: Color(red: 0.380, green: 0.695, blue: 0.715),
+                otherAgentBar: Color(red: 0.630, green: 0.665, blue: 0.800),
                 track: Color.white.opacity(0.11),
                 paceTick: Color.white.opacity(0.88),
                 amber: Color(red: 0.965, green: 0.665, blue: 0.275),
@@ -92,6 +104,12 @@ struct YosemitePalette {
             lavenderSoft: Color(red: 0.459, green: 0.278, blue: 0.878).opacity(0.10),
             opencodeBar: Color(red: 0.388, green: 0.420, blue: 0.471),
             codexBar: Color(red: 0.169, green: 0.169, blue: 0.188),
+            arkBar: Color(red: 0.200, green: 0.455, blue: 0.875),
+            bailianBar: Color(red: 0.855, green: 0.435, blue: 0.165),
+            localBar: Color(red: 0.135, green: 0.565, blue: 0.455),
+            anthropicBar: Color(red: 0.745, green: 0.430, blue: 0.355),
+            openaiBar: Color(red: 0.220, green: 0.505, blue: 0.525),
+            otherAgentBar: Color(red: 0.460, green: 0.495, blue: 0.640),
             track: Color(red: 0.09, green: 0.09, blue: 0.09).opacity(0.085),
             paceTick: Color(red: 0.09, green: 0.09, blue: 0.09).opacity(0.78),
             amber: Color(red: 0.698, green: 0.340, blue: 0.0),
@@ -112,7 +130,12 @@ struct YosemitePalette {
         case "antigravity": return lavenderBar
         case "opencode": return opencodeBar
         case "codex": return codexBar
-        default: return lavenderBar
+        case "ark": return arkBar
+        case "bailian": return bailianBar
+        case "local": return localBar
+        case "anthropic": return anthropicBar
+        case "openai": return openaiBar
+        default: return otherAgentBar
         }
     }
 

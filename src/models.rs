@@ -53,6 +53,18 @@ pub struct DailyAgentBreakdown {
     pub id: String,
     pub name: String,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_hit_percent: Option<f64>,
+    #[serde(default)]
+    pub sessions: Option<usize>,
+    #[serde(default)]
+    pub models: Vec<ModelUsageRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

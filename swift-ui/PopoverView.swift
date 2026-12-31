@@ -5,6 +5,7 @@ final class PopoverUIState: ObservableObject {
     @Published var expandedQuotaId: String? = nil
     @Published var expandedAgentId: String? = nil
     @Published var hoveredDayIdx: Int? = nil
+    @Published var selectedDayKey: String? = nil
     @Published var hoveredQuotaId: String? = nil
     @Published var hoveredAgentId: String? = nil
     @Published var hoveredPaceId: String? = nil
@@ -15,9 +16,24 @@ final class PopoverUIState: ObservableObject {
         isPinMenuOpen = false
         isSettingsOpen = false
         hoveredDayIdx = nil
+        selectedDayKey = nil
         hoveredQuotaId = nil
         hoveredAgentId = nil
         hoveredPaceId = nil
+    }
+
+    func selectDay(dateKey: String, isToday: Bool) {
+        if isToday || selectedDayKey == dateKey {
+            selectedDayKey = nil
+        } else {
+            selectedDayKey = dateKey
+        }
+        expandedAgentId = nil
+    }
+
+    func clearSelectedDay() {
+        selectedDayKey = nil
+        expandedAgentId = nil
     }
 
     func openSettings() {
@@ -1114,33 +1130,117 @@ struct PopoverView: View {
 
     private var usageCard: some View {
         let stats = store.projectedStats
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(L10n.tr(lang, zh: "今日用量", en: "Today's Usage"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(p.ink)
-                Spacer()
-                Text(
-                    stats.todayTotalTokens > 0
-                        ? (lang == .en
-                            ? "\(stats.todaySessions) sessions · \(Int(stats.todayCacheHitPercent.rounded()))% cache"
-                            : "共 \(stats.todaySessions) 会话 · 缓存 \(Int(stats.todayCacheHitPercent.rounded()))%")
-                        : L10n.tr(lang, zh: "今日暂无本地记录", en: "No local usage today")
-                )
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundStyle(p.subtle)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 9)
-            .padding(.bottom, 5)
+        let baselineIds: Set<String> = ["antigravity", "opencode", "codex"]
+        let todayFiltered = stats.todayAgents.filter { $0.totalTokens > 0 || baselineIds.contains($0.id) }
+        let todayDisplayed = todayFiltered.isEmpty ? stats.todayAgents : todayFiltered
 
-            HStack(spacing: 5) {
-                Text("Agent").frame(width: 96, alignment: .leading)
-                Text(L10n.tr(lang, zh: "总量", en: "Total")).frame(width: 48, alignment: .trailing)
-                Text(L10n.tr(lang, zh: "会话", en: "Sess.")).frame(width: 34, alignment: .trailing)
-                Text(L10n.tr(lang, zh: "速率", en: "Pace")).frame(width: 38, alignment: .trailing)
-                Text(L10n.tr(lang, zh: "缓存", en: "Cache")).frame(width: 36, alignment: .trailing)
+        let todayDateKey = stats.days.last?.dateKey
+        let selectedDay: DailyUsageBar? = uiState.selectedDayKey.flatMap { key in
+            guard key != todayDateKey else { return nil }
+            return stats.days.first(where: { $0.dateKey == key })
+        }
+        let isHistorical = selectedDay != nil
+
+        let histPairs: [(row: AgentUsageRow, hasDetail: Bool)] = selectedDay.map { day in
+            day.agents.filter { $0.totalTokens > 0 }.map { seg in
+                let r = AgentUsageRow(
+                    id: seg.id,
+                    name: seg.name,
+                    totalTokens: seg.totalTokens,
+                    inputTokens: seg.inputTokens ?? 0,
+                    cacheTokens: seg.cacheTokens ?? 0,
+                    outputTokens: seg.outputTokens ?? 0,
+                    cacheHitPercent: seg.cacheHitPercent ?? 0,
+                    sessions: seg.sessions ?? 0,
+                    paceMultiplier: nil,
+                    models: seg.models ?? []
+                )
+                return (r, seg.hasDetailedMetrics)
+            }
+        } ?? []
+
+        let histShares: [Int] = selectedDay.map { day in
+            let tot = Double(max(1, day.totalTokens))
+            return Formatters.roundedPercentages(histPairs.map { Double($0.row.totalTokens) / tot * 100.0 })
+        } ?? []
+
+        let maxHistRows: Int = stats.days.reduce(0) { acc, day in
+            Swift.max(acc, day.agents.filter { $0.totalTokens > 0 }.count)
+        }
+        let maxDayRows = Swift.max(todayDisplayed.count, maxHistRows)
+        let isCompact = maxDayRows >= 5
+        let rowUnitHeight: CGFloat = isCompact ? 21.0 : 26.0
+        let rowSpacing: CGFloat = isCompact ? 0.5 : 1.0
+        let stableMinHeight: CGFloat = CGFloat(max(1, maxDayRows)) * rowUnitHeight
+            + CGFloat(max(0, maxDayRows - 1)) * rowSpacing
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                if let day = selectedDay {
+                    HStack(spacing: 2) {
+                        Text(day.label)
+                            .foregroundStyle(p.lavender)
+                            .monospacedDigit()
+                        Text(L10n.tr(lang, zh: "用量", en: "Usage"))
+                            .foregroundStyle(p.ink)
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) {
+                            uiState.clearSelectedDay()
+                        }
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text(L10n.tr(lang, zh: "今日", en: "Today"))
+                                .font(.system(size: 9.5, weight: .medium))
+                        }
+                        .foregroundStyle(p.muted)
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(p.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(p.line, lineWidth: 0.6)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.95, reduceMotion: reduceMotion))
+                    .e2eTarget("usage.back_today")
+                    .help(L10n.tr(lang, zh: "返回今日用量", en: "Back to Today"))
+                } else {
+                    Text(L10n.tr(lang, zh: "今日用量", en: "Today's Usage"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(usageHeaderSummary(stats: stats, selectedDay: selectedDay))
+                    .font(.system(size: 10))
+                    .monospacedDigit()
+                    .foregroundStyle(p.subtle)
+                    .lineLimit(1)
+            }
+            .frame(height: 20)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            HStack(spacing: 4) {
+                Text("Agent").frame(width: 120, alignment: .leading)
+                Text(L10n.tr(lang, zh: "总量", en: "Total")).frame(width: 42, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "会话", en: "Sess.")).frame(width: 28, alignment: .trailing)
+                Text(isHistorical
+                    ? L10n.tr(lang, zh: "占比", en: "Share")
+                    : L10n.tr(lang, zh: "速率", en: "Pace")
+                ).frame(width: 32, alignment: .trailing)
+                Text(L10n.tr(lang, zh: "缓存", en: "Cache")).frame(width: 32, alignment: .trailing)
                 Text("In / Out").frame(maxWidth: .infinity, alignment: .trailing)
             }
             .font(.system(size: 9.5))
@@ -1148,13 +1248,39 @@ struct PopoverView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 3)
 
-            VStack(spacing: 1) {
-                ForEach(stats.todayAgents) { a in
-                    agentRow(a)
+            Group {
+                if let _ = selectedDay {
+                    if histPairs.isEmpty {
+                        Text(L10n.tr(lang, zh: "暂无记录", en: "No activity"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(p.subtle)
+                            .frame(maxWidth: .infinity, minHeight: stableMinHeight, alignment: .center)
+                    } else {
+                        VStack(spacing: rowSpacing) {
+                            ForEach(Array(histPairs.enumerated()), id: \.element.row.id) { idx, item in
+                                let pct = idx < histShares.count ? "\(histShares[idx])%" : "—"
+                                agentRow(
+                                    item.row,
+                                    compact: isCompact,
+                                    shareText: pct,
+                                    hasDetail: item.hasDetail
+                                )
+                            }
+                        }
+                        .frame(minHeight: stableMinHeight, alignment: .top)
+                    }
+                } else {
+                    VStack(spacing: rowSpacing) {
+                        ForEach(todayDisplayed) { a in
+                            agentRow(a, compact: isCompact)
+                        }
+                    }
+                    .frame(minHeight: stableMinHeight, alignment: .top)
                 }
             }
             .padding(.horizontal, 4)
-            .padding(.bottom, 6)
+            .padding(.bottom, isCompact ? 4 : 6)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: uiState.selectedDayKey)
 
             Rectangle()
                 .fill(p.line)
@@ -1166,29 +1292,46 @@ struct PopoverView: View {
         .background(cardBackground)
     }
 
-    private func agentRow(_ a: AgentUsageRow) -> some View {
+    private func usageHeaderSummary(stats: LocalStats, selectedDay: DailyUsageBar?) -> String {
+        if let day = selectedDay {
+            if day.totalTokens > 0 {
+                if day.sessions >= 0 {
+                    return lang == .en
+                        ? "\(day.sessions) sessions · \(Int(day.cacheHitPercent.rounded()))% cache"
+                        : "共 \(day.sessions) 会话 · 缓存 \(Int(day.cacheHitPercent.rounded()))%"
+                }
+                return Formatters.tokens(day.totalTokens)
+            }
+            return L10n.tr(lang, zh: "当日无本地记录", en: "No local usage")
+        }
+        return stats.todayTotalTokens > 0
+            ? (lang == .en
+                ? "\(stats.todaySessions) sessions · \(Int(stats.todayCacheHitPercent.rounded()))% cache"
+                : "共 \(stats.todaySessions) 会话 · 缓存 \(Int(stats.todayCacheHitPercent.rounded()))%")
+            : L10n.tr(lang, zh: "今日暂无本地记录", en: "No local usage today")
+    }
+
+    private func agentRow(
+        _ a: AgentUsageRow,
+        compact: Bool = false,
+        shareText: String? = nil,
+        hasDetail: Bool = true
+    ) -> some View {
         let hasData = a.totalTokens > 0
         let canExpand = hasData && !a.models.isEmpty
         let isExpanded = canExpand && uiState.expandedAgentId == a.id
         let isHovered = uiState.hoveredAgentId == a.id
-        let paceText = a.paceMultiplier.map { String(format: "%.1fx", $0) } ?? "—"
-        let paceHigh = (a.paceMultiplier ?? 0) >= 1.5
+        let fourthText = shareText ?? (a.paceMultiplier.map { String(format: "%.1fx", $0) } ?? "—")
+        let paceHigh = shareText == nil && (a.paceMultiplier ?? 0) >= 1.5
         let modelPcts = Formatters.roundedPercentages(a.models.map { $0.sharePercent })
 
-        return VStack(spacing: 0) {
-            Button {
-                guard canExpand else { return }
-                withAnimation(drawerAnimation) {
-                    uiState.toggleAgentExpand(a.id, hasModels: canExpand)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    HStack(spacing: 5) {
+        let rowLabel = HStack(spacing: 4) {
+                    HStack(spacing: 4) {
                         Circle()
                             .fill(p.agentColor(a.id))
                             .frame(width: 6, height: 6)
                             .opacity(hasData ? 1 : 0.40)
-                        Text(a.name)
+                        Text(L10n.agentName(id: a.id, fallback: a.name, lang: lang))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(hasData ? p.ink : p.subtle)
                             .lineLimit(1)
@@ -1199,45 +1342,57 @@ struct PopoverView: View {
                                 .rotationEffect(.degrees(isExpanded ? 180 : 0))
                         }
                     }
-                    .frame(width: 96, alignment: .leading)
+                    .frame(width: 120, alignment: .leading)
 
                     Text(hasData ? Formatters.tokens(a.totalTokens) : "—")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(hasData ? p.ink : p.subtle.opacity(0.65))
-                        .frame(width: 48, alignment: .trailing)
+                        .frame(width: 42, alignment: .trailing)
 
-                    Text(hasData ? "\(a.sessions)" : "—")
+                    Text(hasData && hasDetail ? "\(a.sessions)" : "—")
                         .font(.system(size: 11))
-                        .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
-                        .frame(width: 34, alignment: .trailing)
+                        .foregroundStyle(hasData && hasDetail ? p.muted : p.subtle.opacity(0.65))
+                        .frame(width: 28, alignment: .trailing)
 
-                    Text(hasData ? paceText : "—")
+                    Text(hasData ? fourthText : "—")
                         .font(.system(size: 11, weight: paceHigh ? .semibold : .regular))
                         .foregroundStyle(paceHigh ? p.amber : (hasData ? p.muted : p.subtle.opacity(0.65)))
-                        .frame(width: 38, alignment: .trailing)
+                        .frame(width: 32, alignment: .trailing)
 
-                    Text(hasData ? "\(Int(a.cacheHitPercent.rounded()))%" : "—")
+                    Text(hasData && hasDetail ? "\(Int(a.cacheHitPercent.rounded()))%" : "—")
                         .font(.system(size: 11))
-                        .foregroundStyle(hasData ? p.muted : p.subtle.opacity(0.65))
-                        .frame(width: 36, alignment: .trailing)
+                        .foregroundStyle(hasData && hasDetail ? p.muted : p.subtle.opacity(0.65))
+                        .frame(width: 32, alignment: .trailing)
 
-                    Text(hasData ? Formatters.shortIO(input: a.inputTokens, output: a.outputTokens) : "—")
+                    Text(hasData && hasDetail ? Formatters.shortIO(input: a.inputTokens, output: a.outputTokens) : "—")
                         .font(.system(size: 10))
-                        .foregroundStyle(hasData ? p.subtle : p.subtle.opacity(0.65))
+                        .foregroundStyle(hasData && hasDetail ? p.subtle : p.subtle.opacity(0.65))
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .lineLimit(1)
                 }
                 .monospacedDigit()
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5.5)
+                .padding(.vertical, compact ? 3.0 : 5.5)
                 .contentShape(Rectangle())
+
+        return VStack(spacing: 0) {
+            if canExpand {
+                Button {
+                    withAnimation(drawerAnimation) {
+                        uiState.toggleAgentExpand(a.id, hasModels: true)
+                    }
+                } label: {
+                    rowLabel
+                }
+                .buttonStyle(.plain)
+                .e2eTarget("agent.expand.\(a.id)")
+            } else {
+                rowLabel
+                    .e2eTarget("agent.expand.\(a.id)")
             }
-            .buttonStyle(.plain)
-            .disabled(!canExpand)
-            .e2eTarget("agent.expand.\(a.id)")
 
             if isExpanded {
-                VStack(spacing: 4) {
+                VStack(spacing: compact ? 2.5 : 4) {
                     ForEach(Array(a.models.enumerated()), id: \.element.id) { idx, m in
                         let pctDisplay = idx < modelPcts.count ? modelPcts[idx] : Int(m.sharePercent.rounded())
                         HStack(spacing: 6) {
@@ -1273,7 +1428,7 @@ struct PopoverView: View {
                 }
                 .padding(.leading, 19)
                 .padding(.trailing, 8)
-                .padding(.bottom, 6)
+                .padding(.bottom, compact ? 4 : 6)
                 .clipped()
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
             }
@@ -1290,7 +1445,13 @@ struct PopoverView: View {
     private func trendSection(_ days: [DailyUsageBar]) -> some View {
         let maxTok = max(1.0, days.map { Double($0.totalTokens) }.max() ?? 1.0)
         let isHovering = uiState.hoveredDayIdx != nil
-        let activeIdx = uiState.hoveredDayIdx ?? (days.isEmpty ? nil : days.count - 1)
+        let selectedIdx: Int? = uiState.selectedDayKey.flatMap { key in
+            guard let i = days.firstIndex(where: { $0.dateKey == key }), i != days.count - 1 else {
+                return nil
+            }
+            return i
+        }
+        let activeIdx = uiState.hoveredDayIdx ?? selectedIdx ?? (days.isEmpty ? nil : days.count - 1)
         let activeDay = activeIdx.flatMap { days.indices.contains($0) ? days[$0] : nil }
         let isTodayActive = activeIdx != nil && activeIdx == days.count - 1
 
@@ -1303,13 +1464,13 @@ struct PopoverView: View {
                 if let d = activeDay {
                     HStack(spacing: 4) {
                         Text(isTodayActive ? L10n.tr(lang, zh: "今日", en: "Today") : d.label)
-                            .foregroundStyle(p.muted)
+                            .foregroundStyle(selectedIdx != nil && !isHovering && activeIdx == selectedIdx ? p.lavender : p.muted)
                         if d.totalTokens > 0 {
                             Text(Formatters.tokens(d.totalTokens))
                                 .fontWeight(.semibold)
                                 .foregroundStyle(p.lavender)
                                 .contentTransition(reduceMotion ? .identity : .numericText())
-                            if isHovering && d.sessions >= 0 {
+                            if (isHovering || selectedIdx != nil) && d.sessions >= 0 {
                                 Text(lang == .en
                                     ? "· \(d.sessions) sess · \(Int(d.cacheHitPercent.rounded()))% cache"
                                     : "· \(d.sessions) 会话 · 缓存 \(Int(d.cacheHitPercent.rounded()))%")
@@ -1330,48 +1491,68 @@ struct PopoverView: View {
             GeometryReader { geo in
                 HStack(spacing: 2) {
                     ForEach(Array(days.enumerated()), id: \.element.id) { idx, d in
+                        let isSelected = selectedIdx == idx
                         let isHighlighted = activeIdx == idx
+                        let isTodayBar = idx == days.count - 1
                         let barH: CGFloat = d.totalTokens > 0
                             ? max(4, CGFloat(Double(d.totalTokens) / maxTok) * 48.0)
                             : 3
 
-                        VStack(spacing: 4) {
-                            ZStack(alignment: .bottom) {
-                                Color.clear.frame(height: 50)
-                                if d.totalTokens > 0 {
-                                    VStack(spacing: 0) {
-                                        ForEach(d.agents.reversed()) { seg in
-                                            let ratio = Double(seg.totalTokens) / Double(max(1, d.totalTokens))
-                                            Rectangle()
-                                                .fill(p.agentColor(seg.id))
-                                                .frame(height: max(1, barH * CGFloat(ratio)))
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.13)) {
+                                uiState.selectDay(dateKey: d.dateKey, isToday: isTodayBar)
+                            }
+                        } label: {
+                            VStack(spacing: 4) {
+                                ZStack(alignment: .bottom) {
+                                    Color.clear.frame(height: 50)
+                                    if d.totalTokens > 0 {
+                                        VStack(spacing: 0) {
+                                            ForEach(d.agents.reversed()) { seg in
+                                                let ratio = Double(seg.totalTokens) / Double(max(1, d.totalTokens))
+                                                Rectangle()
+                                                    .fill(p.agentColor(seg.id))
+                                                    .frame(height: max(1, barH * CGFloat(ratio)))
+                                            }
                                         }
+                                        .frame(width: 24, height: barH)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                            .fill(p.track)
+                                            .frame(width: 24, height: 3)
                                     }
-                                    .frame(width: 24, height: barH)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                } else {
-                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                        .fill(p.track)
-                                        .frame(width: 24, height: 3)
                                 }
+                                Text(d.label)
+                                    .font(.system(size: 9.5, weight: (isSelected || isHighlighted) ? .semibold : .regular))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? p.lavender : (isHighlighted ? p.ink : p.subtle))
                             }
-                            Text(d.label)
-                                .font(.system(size: 9.5, weight: isHighlighted ? .semibold : .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(isHighlighted ? p.ink : p.subtle)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background(
+                                ZStack {
+                                    if uiState.hoveredDayIdx == idx {
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(p.glide)
+                                            .matchedGeometryEffect(id: "dayGlide", in: chartNS)
+                                    }
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(p.lavenderSoft)
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(p.lavender.opacity(0.55), lineWidth: 0.85)
+                                    }
+                                }
+                                .allowsHitTesting(false)
+                            )
+                            .contentShape(Rectangle())
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(
-                            ZStack {
-                                if uiState.hoveredDayIdx == idx {
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(p.glide)
-                                        .matchedGeometryEffect(id: "dayGlide", in: chartNS)
-                                }
-                            }
-                        )
+                        .buttonStyle(.plain)
                         .e2eTarget("trend.bar.\(idx)")
+                        .help(isTodayBar
+                            ? L10n.tr(lang, zh: "返回今日用量", en: "Show Today's usage")
+                            : L10n.tr(lang, zh: "点击查看当日明细", en: "Click to view daily breakdown"))
                     }
                 }
                 .contentShape(Rectangle())
@@ -1397,12 +1578,12 @@ struct PopoverView: View {
             .padding(.horizontal, 8)
             .padding(.bottom, 2)
 
-            HStack(spacing: 10) {
-                Spacer()
+            TrailingFlowLayout(horizontalSpacing: 10, verticalSpacing: 4) {
                 ForEach(store.visibleAgentLegend, id: \.id) { ag in
                     legendDot(ag.name, color: p.agentColor(ag.id))
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
@@ -1550,6 +1731,70 @@ extension View {
                 )
             }
         )
+    }
+}
+
+private struct TrailingFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 10
+    var verticalSpacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        let width = proposal.width ?? (rows.map(\.width).max() ?? 0)
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.maxX - row.width
+            for item in row.items {
+                let itemY = y + (row.height - item.size.height) / 2
+                item.subview.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            let needed = current.items.isEmpty ? size.width : (current.width + horizontalSpacing + size.width)
+            if !current.items.isEmpty && needed > maxWidth {
+                rows.append(current)
+                current = Row(items: [RowItem(subview: subview, size: size)], width: size.width, height: size.height)
+            } else {
+                current.items.append(RowItem(subview: subview, size: size))
+                current.width = needed
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.items.isEmpty {
+            rows.append(current)
+        }
+        return rows
     }
 }
 

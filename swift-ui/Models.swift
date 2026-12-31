@@ -52,6 +52,38 @@ struct DailyAgentBreakdown: Codable, Equatable, Identifiable {
     let id: String
     let name: String
     let totalTokens: UInt64
+    let inputTokens: UInt64?
+    let cacheTokens: UInt64?
+    let outputTokens: UInt64?
+    let cacheHitPercent: Double?
+    let sessions: Int?
+    let models: [ModelUsageRow]?
+
+    init(
+        id: String,
+        name: String,
+        totalTokens: UInt64,
+        inputTokens: UInt64? = nil,
+        cacheTokens: UInt64? = nil,
+        outputTokens: UInt64? = nil,
+        cacheHitPercent: Double? = nil,
+        sessions: Int? = nil,
+        models: [ModelUsageRow]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.cacheTokens = cacheTokens
+        self.outputTokens = outputTokens
+        self.cacheHitPercent = cacheHitPercent
+        self.sessions = sessions
+        self.models = models
+    }
+
+    var hasDetailedMetrics: Bool {
+        inputTokens != nil && sessions != nil
+    }
 }
 
 struct DailyUsageBar: Codable, Equatable, Identifiable {
@@ -94,10 +126,13 @@ struct AppSettings: Codable, Equatable {
         "agy_gemini", "agy_claude", "codex", "opencode", "ark", "bailian"
     ]
     static let defaultAgentOrder: [String] = [
+        "antigravity", "opencode", "ark", "bailian", "local", "codex"
+    ]
+    static let legacyAgentOrder: [String] = [
         "antigravity", "opencode", "codex"
     ]
     static let allowedAlertThresholds: [Int] = [80, 85, 90, 0]
-    static let allowedRefreshIntervals: [Int] = [60, 180, 300, 600]
+    static let allowedRefreshIntervals: [Int] = [300, 600, 1800]
 
     var displayMode: String
     var quotaViewMode: QuotaViewMode
@@ -119,7 +154,7 @@ struct AppSettings: Codable, Equatable {
         agentOrder: [String] = Self.defaultAgentOrder,
         hiddenAgents: [String] = [],
         alertThreshold: Int = 85,
-        refreshIntervalSec: Int = 180,
+        refreshIntervalSec: Int = 1800,
         language: AppLanguage = .system
     ) {
         self.displayMode = displayMode
@@ -146,8 +181,8 @@ struct AppSettings: Codable, Equatable {
         self.hiddenAgents = try c.decodeIfPresent([String].self, forKey: .hiddenAgents) ?? []
         let alert = try c.decodeIfPresent(Int.self, forKey: .alertThreshold) ?? 85
         self.alertThreshold = Self.allowedAlertThresholds.contains(alert) ? alert : 85
-        let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 180
-        self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 180
+        let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 1800
+        self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 1800
         let rawLang = try c.decodeIfPresent(String.self, forKey: .language) ?? AppLanguage.system.rawValue
         self.language = AppLanguage(rawValue: rawLang) ?? .system
     }
@@ -157,10 +192,10 @@ struct AppSettings: Codable, Equatable {
             || quotaOrder != Self.defaultQuotaOrder
             || !hiddenQuotas.isEmpty
             || !showLocalStats
-            || agentOrder != Self.defaultAgentOrder
+            || (agentOrder != Self.defaultAgentOrder && agentOrder != Self.legacyAgentOrder)
             || !hiddenAgents.isEmpty
             || alertThreshold != 85
-            || refreshIntervalSec != 180
+            || refreshIntervalSec != 1800
             || language != .system
     }
 }

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Combine
 
@@ -19,12 +20,14 @@ final class QuotaStore: ObservableObject {
     private let persistSettings: Bool
     private let pollingEnabled: Bool
     private var isCollecting = false
-    private var lastFullRefresh: Date?
+    private var lastRefreshStartedAt: Date?
     private var lastManualRefresh: Date?
     private var pollTimer: Timer?
     private var doneResetTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
+    private var wakeRefreshTask: Task<Void, Never>?
 
-    private static let staleThreshold: TimeInterval = 45
+    static let popoverOpenCooldown: TimeInterval = 90
     private static let manualDebounce: TimeInterval = 2
 
     static let appSupportDir: URL = {
@@ -77,21 +80,30 @@ final class QuotaStore: ObservableObject {
 
         if startPolling {
             startBackgroundTimer()
-            refreshAll(manual: false)
+            observeSystemWake()
+            refreshAll(manual: false, silent: true)
         }
     }
 
     deinit {
         pollTimer?.invalidate()
         doneResetTask?.cancel()
+        wakeRefreshTask?.cancel()
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    private func effectiveBackgroundInterval() -> TimeInterval {
+        TimeInterval(min(1800, max(300, settings.refreshIntervalSec)))
     }
 
     private func startBackgroundTimer() {
         pollTimer?.invalidate()
-        let interval = TimeInterval(max(60, settings.refreshIntervalSec))
+        let interval = effectiveBackgroundInterval()
         pollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshAll(manual: false)
+                self?.refreshAll(manual: false, silent: true)
             }
         }
         if let t = pollTimer {
@@ -99,27 +111,58 @@ final class QuotaStore: ObservableObject {
         }
     }
 
-    func onPopoverOpened() {
-        if let last = lastFullRefresh, Date().timeIntervalSince(last) < Self.staleThreshold {
-            refreshLocalStatsFast()
-        } else {
-            refreshAll(manual: false)
+    private func observeSystemWake() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.wakeRefreshTask?.cancel()
+                self.wakeRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled, let self = self else { return }
+                    let elapsed = Date().timeIntervalSince(self.lastRefreshStartedAt ?? .distantPast)
+                    if elapsed >= self.effectiveBackgroundInterval() {
+                        self.refreshAll(manual: false, silent: true)
+                    }
+                }
+            }
         }
     }
 
-    func refreshAll(manual: Bool) {
+    @discardableResult
+    func onPopoverOpened(now: Date = Date()) -> Bool {
+        if let last = lastRefreshStartedAt, now.timeIntervalSince(last) < Self.popoverOpenCooldown {
+            return false
+        }
+        guard !isCollecting else { return false }
+        refreshAll(manual: false, silent: false, now: now)
+        return true
+    }
+
+    func refreshAll(manual: Bool, silent: Bool = false, now: Date = Date()) {
         // Check in-flight lock BEFORE debounce so rapid clicks never fake early success.
         guard !isCollecting else { return }
         if manual {
             onManualActivity?()
-            if let last = lastManualRefresh, Date().timeIntervalSince(last) < Self.manualDebounce {
+            if let last = lastManualRefresh, now.timeIntervalSince(last) < Self.manualDebounce {
                 return
             }
-            lastManualRefresh = Date()
+            lastManualRefresh = now
+        }
+        // Anchor the 90s cooldown at the START of the refresh so repeated clicks inside the window do not extend or re-trigger it.
+        lastRefreshStartedAt = now
+        if pollingEnabled {
+            startBackgroundTimer()
         }
         isCollecting = true
-        doneResetTask?.cancel()
-        refreshState = .loading
+        if !silent {
+            doneResetTask?.cancel()
+            refreshState = .loading
+        }
 
         let coreURL = Self.resolveCoreBinaryURL()
         let runner = self.coreRunnerOverride
@@ -130,7 +173,9 @@ final class QuotaStore: ObservableObject {
                 guard let self = self else { return }
                 self.isCollecting = false
                 guard let data = data else {
-                    self.refreshState = .idle
+                    if !silent {
+                        self.refreshState = .idle
+                    }
                     return
                 }
                 let decoder = JSONDecoder()
@@ -141,33 +186,13 @@ final class QuotaStore: ObservableObject {
                     decoded.autostart = self.isAutostartEnabled
                     decoded.refreshing = false
                     self.payload = decoded
-                    self.lastFullRefresh = Date()
                     self.onUpdate?()
-                    self.showDoneFeedback()
-                } else {
+                    if !silent {
+                        self.showDoneFeedback()
+                    }
+                } else if !silent {
                     self.refreshState = .idle
                 }
-            }
-        }
-    }
-
-    func refreshLocalStatsFast() {
-        guard !isCollecting else { return }
-        let coreURL = Self.resolveCoreBinaryURL()
-        let runner = self.coreRunnerOverride
-        Task.detached(priority: .utility) { [weak self] in
-            let args = ["--stats-only"]
-            guard let data = (runner != nil ? runner!(args) : Self.runCoreProcess(binaryURL: coreURL, args: args)) else {
-                return
-            }
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            guard let newStats = try? decoder.decode(LocalStats.self, from: data) else {
-                return
-            }
-            await MainActor.run { [weak self] in
-                guard let self = self else { return }
-                self.payload.stats = newStats
             }
         }
     }
@@ -263,8 +288,39 @@ final class QuotaStore: ObservableObject {
         persistAndNotify()
     }
 
+    private func dynamicAgentIdsAndFallbacks() -> (ids: [String], fallbacks: [String: String]) {
+        var ids: [String] = []
+        var seen = Set<String>()
+        var fallbacks: [String: String] = Dictionary(uniqueKeysWithValues: Self.agentItems.map { ($0.id, $0.label) })
+
+        for a in payload.stats.todayAgents {
+            if !seen.contains(a.id) {
+                ids.append(a.id)
+                seen.insert(a.id)
+            }
+            if !a.name.isEmpty {
+                fallbacks[a.id] = a.name
+            }
+        }
+        for d in payload.stats.days {
+            for seg in d.agents {
+                if !seen.contains(seg.id) {
+                    ids.append(seg.id)
+                    seen.insert(seg.id)
+                }
+                if !seg.name.isEmpty {
+                    fallbacks[seg.id] = seg.name
+                }
+            }
+        }
+        if ids.isEmpty {
+            ids = Self.agentItems.map { $0.id }
+        }
+        return (ids, fallbacks)
+    }
+
     func moveAgent(id: String, delta: Int) {
-        let validIds = Self.agentItems.map { $0.id }
+        let validIds = dynamicAgentIdsAndFallbacks().ids
         var order = Self.normalizedOrder(current: settings.agentOrder, validIds: validIds, defaults: AppSettings.defaultAgentOrder)
         guard let idx = order.firstIndex(of: id) else { return }
         let target = idx + delta
@@ -371,22 +427,33 @@ final class QuotaStore: ObservableObject {
 
     var orderedAgentCatalog: [(id: String, label: String, isHidden: Bool)] {
         let hiddenSet = Set(settings.hiddenAgents)
-        let validIds = Self.agentItems.map { $0.id }
-        let byId = Dictionary(uniqueKeysWithValues: Self.agentItems.map { ($0.id, $0.label) })
+        let (validIds, fallbacks) = dynamicAgentIdsAndFallbacks()
+        let lang = resolvedLang
         let order = Self.normalizedOrder(current: settings.agentOrder, validIds: validIds, defaults: AppSettings.defaultAgentOrder)
         return order.map { id in
-            (id: id, label: byId[id] ?? id, isHidden: hiddenSet.contains(id))
+            let label = L10n.agentName(id: id, fallback: fallbacks[id] ?? id, lang: lang)
+            return (id: id, label: label, isHidden: hiddenSet.contains(id))
         }
     }
 
     var visibleAgentLegend: [(id: String, name: String)] {
-        orderedAgentCatalog.filter { !$0.isHidden }.map { ($0.id, $0.label) }
+        var active7dIds = Set<String>()
+        for d in projectedStats.days {
+            for seg in d.agents where seg.totalTokens > 0 {
+                active7dIds.insert(seg.id)
+            }
+        }
+        let catalog = orderedAgentCatalog.filter { !$0.isHidden }
+        if !active7dIds.isEmpty {
+            return catalog.filter { active7dIds.contains($0.id) }.map { ($0.id, $0.label) }
+        }
+        return catalog.map { ($0.id, $0.label) }
     }
 
     var projectedStats: LocalStats {
         let hiddenSet = Set(settings.hiddenAgents)
         let raw = payload.stats
-        let allIds = Self.agentItems.map { $0.id }
+        let allIds = dynamicAgentIdsAndFallbacks().ids
         let order = Self.normalizedOrder(current: settings.agentOrder, validIds: allIds, defaults: AppSettings.defaultAgentOrder)
         let visibleIds = order.filter { !hiddenSet.contains($0) }
         let visibleSet = Set(visibleIds)
@@ -407,15 +474,56 @@ final class QuotaStore: ObservableObject {
             let dayTotal = segs.reduce(UInt64(0)) { $0 + $1.totalTokens }
             let allVisible = d.agents.allSatisfy { visibleSet.contains($0.id) }
             let isToday = idx == raw.days.count - 1
+            let hasFullSegDetail = segs.allSatisfy(\.hasDetailedMetrics)
+
+            let dayIn: UInt64
+            let dayCache: UInt64
+            let dayOut: UInt64
+            let daySess: Int
+            let dayHit: Double
+
+            if segs.isEmpty {
+                dayIn = 0
+                dayCache = 0
+                dayOut = 0
+                daySess = 0
+                dayHit = 0
+            } else if hasFullSegDetail {
+                dayIn = segs.reduce(UInt64(0)) { $0 + ($1.inputTokens ?? 0) }
+                dayCache = segs.reduce(UInt64(0)) { $0 + ($1.cacheTokens ?? 0) }
+                dayOut = segs.reduce(UInt64(0)) { $0 + ($1.outputTokens ?? 0) }
+                daySess = segs.reduce(0) { $0 + ($1.sessions ?? 0) }
+                let denom = dayIn + dayCache
+                dayHit = denom > 0 ? (Double(dayCache) / Double(denom)) * 100.0 : 0.0
+            } else if allVisible {
+                dayIn = d.inputTokens
+                dayCache = d.cacheTokens
+                dayOut = d.outputTokens
+                daySess = d.sessions
+                dayHit = d.cacheHitPercent
+            } else if isToday {
+                dayIn = orderedRows.reduce(UInt64(0)) { $0 + $1.inputTokens }
+                dayCache = totalCache
+                dayOut = orderedRows.reduce(UInt64(0)) { $0 + $1.outputTokens }
+                daySess = totalSessions
+                dayHit = cacheHit
+            } else {
+                dayIn = 0
+                dayCache = 0
+                dayOut = 0
+                daySess = -1
+                dayHit = -1
+            }
+
             return DailyUsageBar(
                 dateKey: d.dateKey,
                 label: d.label,
                 totalTokens: dayTotal,
-                inputTokens: allVisible ? d.inputTokens : (isToday ? orderedRows.reduce(UInt64(0)) { $0 + $1.inputTokens } : 0),
-                cacheTokens: allVisible ? d.cacheTokens : (isToday ? totalCache : 0),
-                outputTokens: allVisible ? d.outputTokens : (isToday ? orderedRows.reduce(UInt64(0)) { $0 + $1.outputTokens } : 0),
-                cacheHitPercent: allVisible ? d.cacheHitPercent : (isToday ? cacheHit : -1),
-                sessions: allVisible ? d.sessions : (isToday ? totalSessions : -1),
+                inputTokens: dayIn,
+                cacheTokens: dayCache,
+                outputTokens: dayOut,
+                cacheHitPercent: dayHit,
+                sessions: daySess,
                 agents: segs
             )
         }

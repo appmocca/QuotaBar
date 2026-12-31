@@ -623,11 +623,49 @@ enum E2EHarness {
             h5.pump(0.05)
         }
         let enteredDone = store5.refreshState == .done
+
+        // Deterministic verification: 90s popover-open cooldown anchored to the FIRST click & 30m default silent refresh
+        let cooldownStore = makeFixtureStore(payload: makeStandardPayload(displayMode: "pin:agy_gemini"))
+        var cooldownCalls = 0
+        let cooldownLock = NSLock()
+        cooldownStore.coreRunnerOverride = { _ in
+            cooldownLock.lock()
+            cooldownCalls += 1
+            cooldownLock.unlock()
+            return fixtureJSON
+        }
+        let defaultsOk = AppSettings().refreshIntervalSec == 1800
+            && AppSettings.allowedRefreshIntervals == [300, 600, 1800]
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let o0 = cooldownStore.onPopoverOpened(now: t0)
+        let cdDeadline1 = Date().addingTimeInterval(1.0)
+        while cooldownStore.refreshState == .loading && Date() < cdDeadline1 {
+            h5.pump(0.02)
+        }
+        let o10 = cooldownStore.onPopoverOpened(now: t0.addingTimeInterval(10))
+        let o50 = cooldownStore.onPopoverOpened(now: t0.addingTimeInterval(50))
+        let o89 = cooldownStore.onPopoverOpened(now: t0.addingTimeInterval(89))
+        cooldownLock.lock()
+        let countInside = cooldownCalls
+        cooldownLock.unlock()
+        let o90 = cooldownStore.onPopoverOpened(now: t0.addingTimeInterval(90))
+        let cdDeadline2 = Date().addingTimeInterval(1.0)
+        while cooldownStore.refreshState == .loading && Date() < cdDeadline2 {
+            h5.pump(0.02)
+        }
+        cooldownLock.lock()
+        let countAfter = cooldownCalls
+        cooldownLock.unlock()
+        let cooldownOk = defaultsOk && o0 && !o10 && !o50 && !o89 && countInside == 1 && o90 && countAfter == 2
+
         out.append(h5.capture(
             caseId: "INT-005", label: "refresh_done",
             file: "INT-005_refresh_done.png", outURL: outURL,
-            assertionsPassed: enteredDone,
-            notes: ["transitioned loading -> done=\(enteredDone)"]
+            assertionsPassed: enteredDone && cooldownOk,
+            notes: [
+                "transitioned loading -> done=\(enteredDone)",
+                "defaultsOk=\(defaultsOk) o0=\(o0) o10=\(o10) o50=\(o50) o89=\(o89) callsIn=\(countInside) o90=\(o90) callsOut=\(countAfter)"
+            ]
         ))
 
         // INT-006: Real click ALL 6 quota.expand.<id> buttons + collapse last
@@ -933,6 +971,77 @@ enum E2EHarness {
             notes: ["restored readout back to today"]
         ))
 
+        // INT-011 Click-to-inspect: real NSEvent clicks on bars, stationary chart check, model expansion, empty day, return-to-Today
+        let chartYBefore = h11.targetRects["trend.bar.1"]?.minY ?? -1
+        let cBar1 = h11.click("trend.bar.1", settle: 0.30)
+        let chartYAfterDay1 = h11.targetRects["trend.bar.1"]?.minY ?? -1
+        let stationaryDay1 = chartYBefore > 0 && abs(chartYAfterDay1 - chartYBefore) < 2.0
+        let selDay1Ok = cBar1.ok
+            && h11.uiState.selectedDayKey == "2026-12-26"
+            && h11.uiState.expandedAgentId == nil
+            && stationaryDay1
+
+        // Hover another bar while 12-26 is selected -> selection must stay locked on 12-26
+        h11.uiState.hoverDay(4)
+        let hoverKeepsSel = h11.uiState.selectedDayKey == "2026-12-26"
+        h11.uiState.hoverDay(nil)
+
+        out.append(h11.capture(
+            caseId: "INT-011", label: "select_day1_light",
+            file: "INT-011_select_day1_light.png", outURL: outURL,
+            assertionsPassed: selDay1Ok && hoverKeepsSel,
+            notes: [
+                "clickDay1: \(cBar1.reason)",
+                "sel=\(h11.uiState.selectedDayKey ?? "nil") chartY=\(Int(chartYBefore))->\(Int(chartYAfterDay1))",
+                "hoverKeepsSel=\(hoverKeepsSel)"
+            ]
+        ))
+
+        let cHistExpand = h11.click("agent.expand.opencode", settle: 0.20)
+        let histExpandOk = cHistExpand.ok && h11.uiState.expandedAgentId == "opencode"
+        out.append(h11.capture(
+            caseId: "INT-011", label: "day1_expand_model",
+            file: "INT-011_day1_expand_model.png", outURL: outURL,
+            assertionsPassed: histExpandOk,
+            notes: ["clickHistExpand: \(cHistExpand.reason) expanded=\(h11.uiState.expandedAgentId ?? "nil")"]
+        ))
+
+        let cEmpty = h11.click("trend.bar.2", settle: 0.28)
+        let chartYEmpty = h11.targetRects["trend.bar.2"]?.minY ?? -1
+        let stationaryEmpty = chartYBefore > 0 && abs(chartYEmpty - chartYBefore) < 2.0
+        let emptyOk = cEmpty.ok
+            && h11.uiState.selectedDayKey == "2026-12-27"
+            && h11.uiState.expandedAgentId == nil
+            && stationaryEmpty
+        out.append(h11.capture(
+            caseId: "INT-011", label: "select_empty_day",
+            file: "INT-011_select_empty_day.png", outURL: outURL,
+            assertionsPassed: emptyOk,
+            notes: [
+                "clickEmpty: \(cEmpty.reason)",
+                "sel=\(h11.uiState.selectedDayKey ?? "nil") chartY=\(Int(chartYBefore))->\(Int(chartYEmpty))"
+            ]
+        ))
+
+        let cBack = h11.click("usage.back_today", settle: 0.14)
+        let backOk = cBack.ok && h11.uiState.selectedDayKey == nil
+        let cToggleOn = h11.click("trend.bar.0", settle: 0.12)
+        let cToggleOff = h11.click("trend.bar.0", settle: 0.12)
+        let cBar3 = h11.click("trend.bar.3", settle: 0.12)
+        let cBar4 = h11.click("trend.bar.4", settle: 0.12)
+        let cBar5 = h11.click("trend.bar.5", settle: 0.12)
+        let cTodayBar = h11.click("trend.bar.6", settle: 0.12)
+        let allBarsOk = backOk
+            && cToggleOn.ok && cToggleOff.ok
+            && cBar3.ok && cBar4.ok && cBar5.ok && cTodayBar.ok
+            && h11.uiState.selectedDayKey == nil
+        out.append(h11.capture(
+            caseId: "INT-011", label: "click_return_and_sweep",
+            file: "INT-011_return_today.png", outURL: outURL,
+            assertionsPassed: allBarsOk,
+            notes: ["backOk=\(backOk) toggleOff=\(cToggleOff.ok) todayBar=\(cTodayBar.ok) finalSel=\(h11.uiState.selectedDayKey ?? "nil")"]
+        ))
+
         // INT-012: Live end-to-end quotabar-core snapshot render
         let liveStore = QuotaStore(startPolling: false, persistSettings: true)
         var liveOk = !liveStore.payload.quotas.isEmpty
@@ -1054,6 +1163,106 @@ enum E2EHarness {
             file: "INT-013_after_reset.png", outURL: outURL,
             assertionsPassed: resetOk,
             notes: ["resetOk=\(resetOk) quotas=\(s13.visibleQuotas.count) agents=\(s13.projectedStats.todayAgents.count)"]
+        ))
+
+        // INT-015: Provider-split OpenCode stats (ark, bailian, local, etc.) with Google AI merged into Antigravity
+        let s15 = makeFixtureStore(payload: makeProviderSplitPayload())
+        s15.setLanguage(.zh)
+        let h15 = E2EPanelHarness(store: s15, uiState: PopoverUIState(), scheme: .light)
+        let baseH15 = h15.currentHeight
+
+        let noGoogle15 = !s15.orderedAgentCatalog.contains(where: { $0.id == "google" })
+            && !s15.projectedStats.todayAgents.contains(where: { $0.id == "google" })
+            && !s15.visibleAgentLegend.contains(where: { $0.id == "google" })
+
+        let clickArk = h15.click("agent.expand.ark", settle: 0.22)
+        let arkH15 = h15.currentHeight
+        let arkExpOk = clickArk.ok && h15.uiState.expandedAgentId == "ark" && arkH15 > baseH15 + 10.0
+
+        let clickBln = h15.click("agent.expand.bailian", settle: 0.22)
+        let blnH15 = h15.currentHeight
+        let blnExpOk = clickBln.ok && h15.uiState.expandedAgentId == "bailian" && blnH15 > baseH15 + 8.0
+
+        let clickLoc = h15.click("agent.expand.local", settle: 0.22)
+        let locH15 = h15.currentHeight
+        let locExpOk = clickLoc.ok && h15.uiState.expandedAgentId == "local" && locH15 > baseH15 + 10.0
+
+        let splitExpOk = noGoogle15 && arkExpOk && blnExpOk && locExpOk
+        out.append(h15.capture(
+            caseId: "INT-015", label: "split_light",
+            file: "INT-015_split_light.png", outURL: outURL,
+            assertionsPassed: splitExpOk,
+            notes: [
+                "noGoogle=\(noGoogle15) base=\(Int(baseH15))pt ark=\(arkExpOk)(\(Int(arkH15))pt) bln=\(blnExpOk)(\(Int(blnH15))pt) loc=\(locExpOk)(\(Int(locH15))pt)",
+                "agents=\(s15.projectedStats.todayAgents.map(\.id).joined(separator: ","))",
+                "legend=\(s15.visibleAgentLegend.map(\.id).joined(separator: ","))"
+            ]
+        ))
+        h15.setScheme(.dark)
+        out.append(h15.capture(
+            caseId: "INT-015", label: "split_dark",
+            file: "INT-015_split_dark.png", outURL: outURL,
+            assertionsPassed: splitExpOk,
+            notes: ["dark mode provider-split stats & wrapped legend"]
+        ))
+
+        // Historical day click in ZH multi-provider mode (12-26 用量 / 今日 / 占比)
+        h15.setScheme(.light)
+        _ = h15.click("agent.expand.local", settle: 0.18)
+        let c15Day = h15.click("trend.bar.1", settle: 0.32)
+        out.append(h15.capture(
+            caseId: "INT-015", label: "split_day_zh",
+            file: "INT-015_split_day_zh.png", outURL: outURL,
+            assertionsPassed: c15Day.ok && h15.uiState.selectedDayKey == "2026-12-26" && noGoogle15,
+            notes: ["click 12-26 ZH multi-provider breakdown ok=\(c15Day.ok)"]
+        ))
+        _ = h15.click("usage.back_today", settle: 0.14)
+
+        // Settings reorder ark up & hide local
+        let openSet15 = h15.click("header.settings", settle: 0.20)
+        let catalogIds15 = s15.orderedAgentCatalog.map(\.id)
+        let hasAllSplit = ["ark", "bailian", "local"].allSatisfy { catalogIds15.contains($0) } && !catalogIds15.contains("google")
+        let idxArkBefore = s15.projectedStats.todayAgents.firstIndex(where: { $0.id == "ark" }) ?? -1
+        let cUpArk = h15.click("settings.agent.up.ark", settle: 0.14)
+        let cHideLoc = h15.click("settings.agent.toggle.local", settle: 0.14)
+        let cDone15 = h15.click("settings.done", settle: 0.20)
+        let idxArkAfter = s15.projectedStats.todayAgents.firstIndex(where: { $0.id == "ark" }) ?? -1
+        let locHidden = !s15.projectedStats.todayAgents.contains(where: { $0.id == "local" })
+            && !s15.visibleAgentLegend.contains(where: { $0.id == "local" })
+        let custom15Ok = openSet15.ok && hasAllSplit && cUpArk.ok && cHideLoc.ok && cDone15.ok
+            && idxArkBefore > 0 && idxArkAfter == idxArkBefore - 1 && locHidden
+        out.append(h15.capture(
+            caseId: "INT-015", label: "split_custom_settings",
+            file: "INT-015_split_custom_settings.png", outURL: outURL,
+            assertionsPassed: custom15Ok,
+            notes: [
+                "catalog=\(catalogIds15.joined(separator: ","))",
+                "arkIdx=\(idxArkBefore)->\(idxArkAfter) locHidden=\(locHidden)",
+                "legend=\(s15.visibleAgentLegend.map(\.id).joined(separator: ","))"
+            ]
+        ))
+
+        // Switch language to English and verify localized provider labels
+        _ = h15.click("header.settings", settle: 0.18)
+        let cShowLoc = h15.click("settings.agent.toggle.local", settle: 0.12)
+        let cEn15 = h15.click("settings.lang.en", settle: 0.14)
+        let cDone15En = h15.click("settings.done", settle: 0.20)
+        let legendEnMap = Dictionary(uniqueKeysWithValues: s15.visibleAgentLegend.map { ($0.id, $0.name) })
+        let enLabelsOk = cShowLoc.ok && cEn15.ok && cDone15En.ok
+            && legendEnMap["ark"] == "Volcengine Ark"
+            && legendEnMap["bailian"] == "Alibaba Bailian"
+            && legendEnMap["local"] == "Local Models"
+            && legendEnMap["google"] == nil
+        out.append(h15.capture(
+            caseId: "INT-015", label: "split_en",
+            file: "INT-015_split_en.png", outURL: outURL,
+            assertionsPassed: enLabelsOk,
+            notes: [
+                "ark=\(legendEnMap["ark"] ?? "nil")",
+                "bln=\(legendEnMap["bailian"] ?? "nil")",
+                "loc=\(legendEnMap["local"] ?? "nil")",
+                "noGoogle=\(legendEnMap["google"] == nil)"
+            ]
         ))
 
         return out
@@ -1265,13 +1474,34 @@ enum E2EHarness {
                     DailyAgentBreakdown(id: "codex", name: "Codex", totalTokens: 5_500_000),
                 ]),
                 DailyUsageBar(dateKey: "2026-12-26", label: "12-26", totalTokens: 968_000_000, inputTokens: 47_000_000, cacheTokens: 911_000_000, outputTokens: 10_000_000, cacheHitPercent: 95.1, sessions: 106, agents: [
-                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 821_000_000),
-                    DailyAgentBreakdown(id: "opencode", name: "OpenCode", totalTokens: 110_000_000),
-                    DailyAgentBreakdown(id: "codex", name: "Codex", totalTokens: 37_000_000),
+                    DailyAgentBreakdown(
+                        id: "antigravity", name: "Antigravity", totalTokens: 821_000_000,
+                        inputTokens: 39_800_000, cacheTokens: 773_200_000, outputTokens: 8_000_000,
+                        cacheHitPercent: 95.1, sessions: 72,
+                        models: [
+                            ModelUsageRow(model: "Gemini Carbon High", totalTokens: 520_000_000, inputTokens: 25_200_000, cacheTokens: 489_800_000, outputTokens: 5_000_000, sharePercent: 63.3),
+                            ModelUsageRow(model: "Gemini Hydrogen", totalTokens: 301_000_000, inputTokens: 14_600_000, cacheTokens: 283_400_000, outputTokens: 3_000_000, sharePercent: 36.7),
+                        ]
+                    ),
+                    DailyAgentBreakdown(
+                        id: "opencode", name: "OpenCode", totalTokens: 110_000_000,
+                        inputTokens: 5_200_000, cacheTokens: 103_400_000, outputTokens: 1_400_000,
+                        cacheHitPercent: 95.2, sessions: 22,
+                        models: [
+                            ModelUsageRow(model: "kimi-k3.1-pro", totalTokens: 72_000_000, inputTokens: 3_400_000, cacheTokens: 67_700_000, outputTokens: 900_000, sharePercent: 65.5),
+                            ModelUsageRow(model: "deepseek-v4.1-flash-free", totalTokens: 38_000_000, inputTokens: 1_800_000, cacheTokens: 35_700_000, outputTokens: 500_000, sharePercent: 34.5),
+                        ]
+                    ),
+                    DailyAgentBreakdown(
+                        id: "codex", name: "Codex", totalTokens: 37_000_000,
+                        inputTokens: 2_000_000, cacheTokens: 34_400_000, outputTokens: 600_000,
+                        cacheHitPercent: 94.5, sessions: 12,
+                        models: [
+                            ModelUsageRow(model: "gpt-6.3-astra", totalTokens: 37_000_000, inputTokens: 2_000_000, cacheTokens: 34_400_000, outputTokens: 600_000, sharePercent: 100.0),
+                        ]
+                    ),
                 ]),
-                DailyUsageBar(dateKey: "2026-12-27", label: "12-27", totalTokens: 460_500_000, inputTokens: 23_500_000, cacheTokens: 431_000_000, outputTokens: 6_000_000, cacheHitPercent: 94.8, sessions: 50, agents: [
-                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 460_500_000),
-                ]),
+                DailyUsageBar(dateKey: "2026-12-27", label: "12-27", totalTokens: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, cacheHitPercent: 0, sessions: 0, agents: []),
                 DailyUsageBar(dateKey: "2026-12-28", label: "12-28", totalTokens: 393_400_000, inputTokens: 21_200_000, cacheTokens: 369_600_000, outputTokens: 2_600_000, cacheHitPercent: 94.6, sessions: 49, agents: [
                     DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 393_400_000),
                 ]),
@@ -1287,6 +1517,113 @@ enum E2EHarness {
                     DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 1_720_000_000),
                     DailyAgentBreakdown(id: "opencode", name: "OpenCode", totalTokens: 110_000_000),
                     DailyAgentBreakdown(id: "codex", name: "Codex", totalTokens: 36_800_000),
+                ]),
+            ]
+        )
+        return p
+    }
+
+    private static func makeProviderSplitPayload() -> AppPayload {
+        var p = makeStandardPayload(displayMode: "auto")
+        p.stats = LocalStats(
+            todayTotalTokens: 1_042_800_000,
+            todayCacheHitPercent: 94.6,
+            todaySessions: 128,
+            todayAgents: [
+                AgentUsageRow(
+                    id: "antigravity", name: "Antigravity",
+                    totalTokens: 861_400_000, inputTokens: 43_200_000, cacheTokens: 807_600_000, outputTokens: 10_600_000,
+                    cacheHitPercent: 94.9, sessions: 76, paceMultiplier: 1.4,
+                    models: [
+                        ModelUsageRow(model: "Gemini Carbon High", totalTokens: 540_000_000, inputTokens: 27_000_000, cacheTokens: 506_000_000, outputTokens: 7_000_000, sharePercent: 62.7),
+                        ModelUsageRow(model: "Gemini Hydrogen", totalTokens: 300_000_000, inputTokens: 15_000_000, cacheTokens: 282_000_000, outputTokens: 3_000_000, sharePercent: 34.8),
+                        ModelUsageRow(model: "gemini-4-hydrogen", totalTokens: 21_400_000, inputTokens: 1_200_000, cacheTokens: 19_600_000, outputTokens: 600_000, sharePercent: 2.5),
+                    ]
+                ),
+                AgentUsageRow(
+                    id: "opencode", name: "OpenCode",
+                    totalTokens: 58_400_000, inputTokens: 2_900_000, cacheTokens: 54_200_000, outputTokens: 1_300_000,
+                    cacheHitPercent: 94.9, sessions: 16, paceMultiplier: 0.9,
+                    models: [
+                        ModelUsageRow(model: "kimi-k3.1-pro", totalTokens: 58_400_000, inputTokens: 2_900_000, cacheTokens: 54_200_000, outputTokens: 1_300_000, sharePercent: 100.0),
+                    ]
+                ),
+                AgentUsageRow(
+                    id: "ark", name: "火山方舟",
+                    totalTokens: 46_200_000, inputTokens: 2_100_000, cacheTokens: 43_000_000, outputTokens: 1_100_000,
+                    cacheHitPercent: 95.3, sessions: 14, paceMultiplier: 1.2,
+                    models: [
+                        ModelUsageRow(model: "deepseek-v4.1-flash-1214", totalTokens: 32_000_000, inputTokens: 1_400_000, cacheTokens: 29_800_000, outputTokens: 800_000, sharePercent: 69.3),
+                        ModelUsageRow(model: "kimi-k3.1-pro", totalTokens: 14_200_000, inputTokens: 700_000, cacheTokens: 13_200_000, outputTokens: 300_000, sharePercent: 30.7),
+                    ]
+                ),
+                AgentUsageRow(
+                    id: "bailian", name: "阿里云百炼",
+                    totalTokens: 34_800_000, inputTokens: 1_900_000, cacheTokens: 32_100_000, outputTokens: 800_000,
+                    cacheHitPercent: 94.4, sessions: 9, paceMultiplier: 1.1,
+                    models: [
+                        ModelUsageRow(model: "qwen4-max", totalTokens: 34_800_000, inputTokens: 1_900_000, cacheTokens: 32_100_000, outputTokens: 800_000, sharePercent: 100.0),
+                    ]
+                ),
+                AgentUsageRow(
+                    id: "local", name: "本地模型",
+                    totalTokens: 28_600_000, inputTokens: 2_400_000, cacheTokens: 25_100_000, outputTokens: 1_100_000,
+                    cacheHitPercent: 91.3, sessions: 11, paceMultiplier: 0.7,
+                    models: [
+                        ModelUsageRow(model: "Qwen4-35B-A3B-oQ4e-mtp", totalTokens: 18_200_000, inputTokens: 1_500_000, cacheTokens: 16_000_000, outputTokens: 700_000, sharePercent: 63.6),
+                        ModelUsageRow(model: "c-qwen4-35b", totalTokens: 10_400_000, inputTokens: 900_000, cacheTokens: 9_100_000, outputTokens: 400_000, sharePercent: 36.4),
+                    ]
+                ),
+                AgentUsageRow(
+                    id: "codex", name: "Codex",
+                    totalTokens: 13_400_000, inputTokens: 800_000, cacheTokens: 12_200_000, outputTokens: 400_000,
+                    cacheHitPercent: 93.8, sessions: 2, paceMultiplier: 0.5,
+                    models: [
+                        ModelUsageRow(model: "gpt-6.3-astra", totalTokens: 13_400_000, inputTokens: 800_000, cacheTokens: 12_200_000, outputTokens: 400_000, sharePercent: 100.0),
+                    ]
+                ),
+            ],
+            days: [
+                DailyUsageBar(dateKey: "2026-12-25", label: "12-25", totalTokens: 920_000_000, inputTokens: 46_000_000, cacheTokens: 862_000_000, outputTokens: 12_000_000, cacheHitPercent: 94.9, sessions: 98, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 820_000_000, inputTokens: 41_000_000, cacheTokens: 768_000_000, outputTokens: 11_000_000, cacheHitPercent: 94.9, sessions: 70),
+                    DailyAgentBreakdown(id: "opencode", name: "OpenCode", totalTokens: 60_000_000, inputTokens: 3_000_000, cacheTokens: 56_400_000, outputTokens: 600_000, cacheHitPercent: 94.9, sessions: 16),
+                    DailyAgentBreakdown(id: "local", name: "本地模型", totalTokens: 40_000_000, inputTokens: 2_000_000, cacheTokens: 37_600_000, outputTokens: 400_000, cacheHitPercent: 94.9, sessions: 12),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-26", label: "12-26", totalTokens: 740_000_000, inputTokens: 37_000_000, cacheTokens: 693_000_000, outputTokens: 10_000_000, cacheHitPercent: 94.9, sessions: 86, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 540_000_000, inputTokens: 27_000_000, cacheTokens: 506_000_000, outputTokens: 7_000_000, cacheHitPercent: 94.9, sessions: 54),
+                    DailyAgentBreakdown(id: "ark", name: "火山方舟", totalTokens: 90_000_000, inputTokens: 4_500_000, cacheTokens: 84_200_000, outputTokens: 1_300_000, cacheHitPercent: 94.9, sessions: 14, models: [
+                        ModelUsageRow(model: "deepseek-v4.1-flash-1214", totalTokens: 90_000_000, inputTokens: 4_500_000, cacheTokens: 84_200_000, outputTokens: 1_300_000, sharePercent: 100.0),
+                    ]),
+                    DailyAgentBreakdown(id: "bailian", name: "阿里云百炼", totalTokens: 60_000_000, inputTokens: 3_000_000, cacheTokens: 56_100_000, outputTokens: 900_000, cacheHitPercent: 94.9, sessions: 10, models: [
+                        ModelUsageRow(model: "qwen4-max", totalTokens: 60_000_000, inputTokens: 3_000_000, cacheTokens: 56_100_000, outputTokens: 900_000, sharePercent: 100.0),
+                    ]),
+                    DailyAgentBreakdown(id: "opencode", name: "OpenCode", totalTokens: 50_000_000, inputTokens: 2_500_000, cacheTokens: 46_700_000, outputTokens: 800_000, cacheHitPercent: 94.9, sessions: 8),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-27", label: "12-27", totalTokens: 420_000_000, inputTokens: 21_000_000, cacheTokens: 393_000_000, outputTokens: 6_000_000, cacheHitPercent: 94.9, sessions: 44, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 380_000_000, inputTokens: 19_000_000, cacheTokens: 355_600_000, outputTokens: 5_400_000, cacheHitPercent: 94.9, sessions: 38),
+                    DailyAgentBreakdown(id: "local", name: "本地模型", totalTokens: 40_000_000, inputTokens: 2_000_000, cacheTokens: 37_400_000, outputTokens: 600_000, cacheHitPercent: 94.9, sessions: 6),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-28", label: "12-28", totalTokens: 380_000_000, inputTokens: 19_000_000, cacheTokens: 356_000_000, outputTokens: 5_000_000, cacheHitPercent: 94.9, sessions: 41, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 380_000_000, inputTokens: 19_000_000, cacheTokens: 356_000_000, outputTokens: 5_000_000, cacheHitPercent: 94.9, sessions: 41),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-29", label: "12-29", totalTokens: 640_000_000, inputTokens: 32_000_000, cacheTokens: 600_000_000, outputTokens: 8_000_000, cacheHitPercent: 94.9, sessions: 75, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 540_000_000, inputTokens: 27_000_000, cacheTokens: 506_200_000, outputTokens: 6_800_000, cacheHitPercent: 94.9, sessions: 56),
+                    DailyAgentBreakdown(id: "ark", name: "火山方舟", totalTokens: 60_000_000, inputTokens: 3_000_000, cacheTokens: 56_200_000, outputTokens: 800_000, cacheHitPercent: 94.9, sessions: 12),
+                    DailyAgentBreakdown(id: "codex", name: "Codex", totalTokens: 40_000_000, inputTokens: 2_000_000, cacheTokens: 37_600_000, outputTokens: 400_000, cacheHitPercent: 94.9, sessions: 7),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-30", label: "12-30", totalTokens: 780_000_000, inputTokens: 39_000_000, cacheTokens: 731_000_000, outputTokens: 10_000_000, cacheHitPercent: 94.9, sessions: 92, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 620_000_000, inputTokens: 31_000_000, cacheTokens: 581_000_000, outputTokens: 8_000_000, cacheHitPercent: 94.9, sessions: 64),
+                    DailyAgentBreakdown(id: "bailian", name: "阿里云百炼", totalTokens: 70_000_000, inputTokens: 3_500_000, cacheTokens: 65_600_000, outputTokens: 900_000, cacheHitPercent: 94.9, sessions: 12),
+                    DailyAgentBreakdown(id: "ark", name: "火山方舟", totalTokens: 50_000_000, inputTokens: 2_500_000, cacheTokens: 46_800_000, outputTokens: 700_000, cacheHitPercent: 94.9, sessions: 9),
+                    DailyAgentBreakdown(id: "local", name: "本地模型", totalTokens: 40_000_000, inputTokens: 2_000_000, cacheTokens: 37_600_000, outputTokens: 400_000, cacheHitPercent: 94.9, sessions: 7),
+                ]),
+                DailyUsageBar(dateKey: "2026-12-31", label: "12-31", totalTokens: 1_042_800_000, inputTokens: 53_300_000, cacheTokens: 974_200_000, outputTokens: 15_300_000, cacheHitPercent: 94.8, sessions: 128, agents: [
+                    DailyAgentBreakdown(id: "antigravity", name: "Antigravity", totalTokens: 861_400_000, inputTokens: 43_200_000, cacheTokens: 807_600_000, outputTokens: 10_600_000, cacheHitPercent: 94.9, sessions: 76),
+                    DailyAgentBreakdown(id: "opencode", name: "OpenCode", totalTokens: 58_400_000, inputTokens: 2_900_000, cacheTokens: 54_200_000, outputTokens: 1_300_000, cacheHitPercent: 94.9, sessions: 16),
+                    DailyAgentBreakdown(id: "ark", name: "火山方舟", totalTokens: 46_200_000, inputTokens: 2_100_000, cacheTokens: 43_000_000, outputTokens: 1_100_000, cacheHitPercent: 95.3, sessions: 14),
+                    DailyAgentBreakdown(id: "bailian", name: "阿里云百炼", totalTokens: 34_800_000, inputTokens: 1_900_000, cacheTokens: 32_100_000, outputTokens: 800_000, cacheHitPercent: 94.4, sessions: 9),
+                    DailyAgentBreakdown(id: "local", name: "本地模型", totalTokens: 28_600_000, inputTokens: 2_400_000, cacheTokens: 25_100_000, outputTokens: 1_100_000, cacheHitPercent: 91.3, sessions: 11),
+                    DailyAgentBreakdown(id: "codex", name: "Codex", totalTokens: 13_400_000, inputTokens: 800_000, cacheTokens: 12_200_000, outputTokens: 400_000, cacheHitPercent: 93.8, sessions: 2),
                 ]),
             ]
         )
