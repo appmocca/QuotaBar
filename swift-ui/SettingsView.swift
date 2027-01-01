@@ -10,7 +10,7 @@ struct SettingsView: View {
     private var lang: ResolvedLang { store.resolvedLang }
 
     private var versionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.3"
     }
 
     var body: some View {
@@ -105,8 +105,8 @@ struct SettingsView: View {
 
             settingSegmentedRow(title: L10n.tr(lang, zh: "后台静默刷新", en: "Silent Refresh")) {
                 let intervals: [(Int, String)] = lang == .en
-                    ? [(300, "5m"), (600, "10m"), (1800, "30m")]
-                    : [(300, "5分"), (600, "10分"), (1800, "30分")]
+                    ? [(900, "15m"), (1800, "30m"), (3600, "60m")]
+                    : [(900, "15分"), (1800, "30分"), (3600, "60分")]
                 HStack(spacing: 2) {
                     ForEach(intervals, id: \.0) { sec, label in
                         segmentButton(
@@ -126,8 +126,8 @@ struct SettingsView: View {
             }
             .help(L10n.tr(
                 lang,
-                zh: "点开状态栏 90 秒内不重复刷新；未点开时按此间隔静默刷新",
-                en: "Menu bar clicks use a 90s cooldown; silently refreshes in background at this interval"
+                zh: "后台按此间隔静默刷新；打开弹窗不自动刷新，90 秒内手动刷新不重复发请求",
+                en: "Silently refreshes in background at this interval; opening popover won't auto-refresh, and manual clicks within 90s skip duplicate requests"
             ))
         }
         .padding(.horizontal, 12)

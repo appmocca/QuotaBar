@@ -75,7 +75,7 @@ final class AutoUpdater {
     }
 
     var currentVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.3"
     }
 
     init() {
@@ -407,7 +407,7 @@ final class AutoUpdater {
     nonisolated static func dryRunCheck(currentVersionOverride: String?) async -> Int32 {
         let current = currentVersionOverride
             ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-            ?? "0.3.2"
+            ?? "0.3.3"
         do {
             let rel = try await fetchLatestRelease(userAgentVersion: current)
             guard let curVer = SemVer(current), let remVer = SemVer(rel.tagName) else {

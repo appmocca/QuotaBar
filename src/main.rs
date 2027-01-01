@@ -27,6 +27,10 @@ async fn collect_full_payload() -> AppPayload {
         today_sessions: 0,
         today_agents: Vec::new(),
         days: Vec::new(),
+        hours: Vec::new(),
+        months: Vec::new(),
+        as_of: None,
+        first_seen_by_agent: std::collections::HashMap::new(),
     });
 
     let now_local = Local::now();

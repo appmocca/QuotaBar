@@ -106,6 +106,45 @@ struct LocalStats: Codable, Equatable {
     let todaySessions: Int
     let todayAgents: [AgentUsageRow]
     let days: [DailyUsageBar]
+    let hours: [DailyUsageBar]
+    let months: [DailyUsageBar]
+    let asOf: String?
+    let firstSeenByAgent: [String: String]
+
+    init(
+        todayTotalTokens: UInt64,
+        todayCacheHitPercent: Double,
+        todaySessions: Int,
+        todayAgents: [AgentUsageRow],
+        days: [DailyUsageBar],
+        hours: [DailyUsageBar] = [],
+        months: [DailyUsageBar] = [],
+        asOf: String? = nil,
+        firstSeenByAgent: [String: String] = [:]
+    ) {
+        self.todayTotalTokens = todayTotalTokens
+        self.todayCacheHitPercent = todayCacheHitPercent
+        self.todaySessions = todaySessions
+        self.todayAgents = todayAgents
+        self.days = days
+        self.hours = hours
+        self.months = months
+        self.asOf = asOf
+        self.firstSeenByAgent = firstSeenByAgent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.todayTotalTokens = try c.decode(UInt64.self, forKey: .todayTotalTokens)
+        self.todayCacheHitPercent = try c.decode(Double.self, forKey: .todayCacheHitPercent)
+        self.todaySessions = try c.decode(Int.self, forKey: .todaySessions)
+        self.todayAgents = try c.decode([AgentUsageRow].self, forKey: .todayAgents)
+        self.days = try c.decode([DailyUsageBar].self, forKey: .days)
+        self.hours = try c.decodeIfPresent([DailyUsageBar].self, forKey: .hours) ?? []
+        self.months = try c.decodeIfPresent([DailyUsageBar].self, forKey: .months) ?? []
+        self.asOf = try c.decodeIfPresent(String.self, forKey: .asOf)
+        self.firstSeenByAgent = try c.decodeIfPresent([String: String].self, forKey: .firstSeenByAgent) ?? [:]
+    }
 
     static let empty = LocalStats(
         todayTotalTokens: 0,
@@ -121,6 +160,25 @@ enum QuotaViewMode: String, Codable, Equatable {
     case remaining = "remaining"
 }
 
+enum TrendTokenUnit: String, Codable, Equatable {
+    case m = "M"
+    case b = "B"
+}
+
+enum TrendPeriod: String, Codable, Equatable, CaseIterable {
+    case day = "day"
+    case hour = "hour"
+    case month = "month"
+
+    var next: TrendPeriod {
+        switch self {
+        case .day: return .hour
+        case .hour: return .month
+        case .month: return .day
+        }
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     static let defaultQuotaOrder: [String] = [
         "agy_gemini", "agy_claude", "codex", "opencode", "ark", "bailian"
@@ -132,7 +190,7 @@ struct AppSettings: Codable, Equatable {
         "antigravity", "opencode", "codex"
     ]
     static let allowedAlertThresholds: [Int] = [80, 85, 90, 0]
-    static let allowedRefreshIntervals: [Int] = [300, 600, 1800]
+    static let allowedRefreshIntervals: [Int] = [900, 1800, 3600]
 
     var displayMode: String
     var quotaViewMode: QuotaViewMode
@@ -144,6 +202,8 @@ struct AppSettings: Codable, Equatable {
     var alertThreshold: Int
     var refreshIntervalSec: Int
     var language: AppLanguage
+    var trendTokenUnit: TrendTokenUnit
+    var trendPeriod: TrendPeriod
 
     init(
         displayMode: String = "auto",
@@ -154,8 +214,10 @@ struct AppSettings: Codable, Equatable {
         agentOrder: [String] = Self.defaultAgentOrder,
         hiddenAgents: [String] = [],
         alertThreshold: Int = 85,
-        refreshIntervalSec: Int = 1800,
-        language: AppLanguage = .system
+        refreshIntervalSec: Int = 900,
+        language: AppLanguage = .system,
+        trendTokenUnit: TrendTokenUnit = .m,
+        trendPeriod: TrendPeriod = .day
     ) {
         self.displayMode = displayMode
         self.quotaViewMode = quotaViewMode
@@ -167,6 +229,8 @@ struct AppSettings: Codable, Equatable {
         self.alertThreshold = alertThreshold
         self.refreshIntervalSec = refreshIntervalSec
         self.language = language
+        self.trendTokenUnit = trendTokenUnit
+        self.trendPeriod = trendPeriod
     }
 
     init(from decoder: Decoder) throws {
@@ -181,10 +245,14 @@ struct AppSettings: Codable, Equatable {
         self.hiddenAgents = try c.decodeIfPresent([String].self, forKey: .hiddenAgents) ?? []
         let alert = try c.decodeIfPresent(Int.self, forKey: .alertThreshold) ?? 85
         self.alertThreshold = Self.allowedAlertThresholds.contains(alert) ? alert : 85
-        let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 1800
-        self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 1800
+        let interval = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalSec) ?? 900
+        self.refreshIntervalSec = Self.allowedRefreshIntervals.contains(interval) ? interval : 900
         let rawLang = try c.decodeIfPresent(String.self, forKey: .language) ?? AppLanguage.system.rawValue
         self.language = AppLanguage(rawValue: rawLang) ?? .system
+        let rawUnit = try c.decodeIfPresent(String.self, forKey: .trendTokenUnit) ?? TrendTokenUnit.m.rawValue
+        self.trendTokenUnit = TrendTokenUnit(rawValue: rawUnit) ?? .m
+        let rawPeriod = try c.decodeIfPresent(String.self, forKey: .trendPeriod) ?? TrendPeriod.day.rawValue
+        self.trendPeriod = TrendPeriod(rawValue: rawPeriod) ?? .day
     }
 
     var isCustomizedBeyondDisplayMode: Bool {
@@ -195,7 +263,7 @@ struct AppSettings: Codable, Equatable {
             || (agentOrder != Self.defaultAgentOrder && agentOrder != Self.legacyAgentOrder)
             || !hiddenAgents.isEmpty
             || alertThreshold != 85
-            || refreshIntervalSec != 1800
+            || refreshIntervalSec != 900
             || language != .system
     }
 }
@@ -265,6 +333,70 @@ enum Formatters {
             return "\(Int((v / 1_000).rounded()))K"
         }
         return "\(n)"
+    }
+
+    private static func formatTrimZero(_ value: Double, decimals: Int = 1) -> String {
+        let factor = pow(10.0, Double(decimals))
+        let scaled = (value * factor).rounded() / factor
+        if scaled == scaled.rounded() {
+            return String(format: "%.0f", scaled)
+        }
+        return String(format: "%.\(decimals)f", scaled)
+    }
+
+    /// Formats a `(day, total)` pair using a single consistent unit on both sides.
+    /// - `.m`: `520M` / `1500M` (falls back to `K` on both sides if `total < 100_000`, or raw count if `< 1_000`).
+    /// - `.b`: `0.5B` / `15B` (always `B` on both sides).
+    static func tokenPair(day: UInt64, total: UInt64, unit: TrendTokenUnit) -> (day: String, total: String) {
+        func fmtB(_ n: UInt64) -> String {
+            if n == 0 { return "0B" }
+            let v = Double(n) / 1_000_000_000.0
+            if v >= 0.1 {
+                return "\(formatTrimZero(v, decimals: 1))B"
+            }
+            if v >= 0.01 {
+                return String(format: "%.2fB", v)
+            }
+            return "<0.01B"
+        }
+        func fmtM(_ n: UInt64) -> String {
+            if n == 0 { return "0M" }
+            let v = Double(n) / 1_000_000.0
+            if v >= 100 {
+                return String(format: "%.0fM", v)
+            }
+            if v >= 1 {
+                return "\(formatTrimZero(v, decimals: 1))M"
+            }
+            if v >= 0.1 {
+                return String(format: "%.1fM", v)
+            }
+            return "<0.1M"
+        }
+        func fmtK(_ n: UInt64) -> String {
+            if n == 0 { return "0K" }
+            let v = Double(n) / 1_000.0
+            if v >= 100 {
+                return String(format: "%.0fK", v)
+            }
+            if v >= 1 {
+                return "\(formatTrimZero(v, decimals: 1))K"
+            }
+            return "<1K"
+        }
+
+        switch unit {
+        case .b:
+            return (fmtB(day), fmtB(total))
+        case .m:
+            if total >= 100_000 {
+                return (fmtM(day), fmtM(total))
+            } else if total >= 1_000 {
+                return (fmtK(day), fmtK(total))
+            } else {
+                return ("\(day)", "\(total)")
+            }
+        }
     }
 
     static func percentInt(_ p: Double?) -> String {
@@ -345,5 +477,43 @@ enum Formatters {
     static func shortIO(input: UInt64, output: UInt64) -> String {
         if input == 0 && output == 0 { return "—" }
         return "\(tokens(input)) / \(tokens(output))"
+    }
+
+    private static let enShortMonths = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+
+    static func monthAxisLabel(monthKey: String, lang: ResolvedLang) -> String {
+        let parts = monthKey.split(separator: "-")
+        guard parts.count >= 2, let m = Int(parts[1]), m >= 1 && m <= 12 else {
+            return monthKey
+        }
+        return lang == .en ? enShortMonths[m - 1] : "\(m)月"
+    }
+
+    static func monthHeaderLabel(monthKey: String, currentYear: Int, lang: ResolvedLang) -> String {
+        let parts = monthKey.split(separator: "-")
+        guard parts.count >= 2, let y = Int(parts[0]), let m = Int(parts[1]), m >= 1 && m <= 12 else {
+            return monthKey
+        }
+        if y == currentYear {
+            return lang == .en ? enShortMonths[m - 1] : "\(m)月"
+        }
+        return lang == .en ? "\(enShortMonths[m - 1]) \(y)" : "\(y)年\(m)月"
+    }
+
+    static func hourHeaderLabel(dateKey: String, todayDateKey: String?, lang: ResolvedLang) -> String {
+        // Expects "YYYY-MM-DDTHH:00:00+08:00"
+        guard dateKey.count >= 13 else { return dateKey }
+        let dPrefix = String(dateKey.prefix(10))
+        let md = String(dPrefix.suffix(5))
+        let hhIdxStart = dateKey.index(dateKey.startIndex, offsetBy: 11)
+        let hhIdxEnd = dateKey.index(dateKey.startIndex, offsetBy: 13)
+        let hh = String(dateKey[hhIdxStart..<hhIdxEnd])
+        if let today = todayDateKey, dPrefix == today {
+            return "\(hh):00"
+        }
+        return "\(md) \(hh):00"
     }
 }

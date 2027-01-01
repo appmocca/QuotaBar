@@ -2,6 +2,14 @@
 
 QuotaBar 的主要版本更新记录。
 
+## v0.3.3 (2027-01-01)
+
+- **小时 / 天 / 月三视角切换 & `M ↔ B` 单位切换**：点击图表左上标题循环切换 **`近 7 日 → 近 24 小时 → 近 6 个月`**（常态无图标，悬停浮现胶囊底与 macOS 原生 `↕`，自动记忆上次视角）；点击右上角 `当日 / 周期总量` 可在 `M` 与 `B` 间同步切换两侧单位；全部 24 小时与 6 个自然月（含当前小时 / 当月）均可原位钻取明细，表格与图例预留高度保持 `0.0pt` 零跳动，修复 4 位月会话数截断及冗余缩写（首次非整月说明移入柱子 tooltip）。
+- **单时钟 60fps 抽屉动效重构（`PanelMotion.swift`）**：引入单一 60fps `DrawerMotionController`、逐帧高度裁剪 `ExpandableDrawer` 与顶边锚定同步 `PanelResizeCoordinator`，彻底消除展开长模型列表时的弹窗上弹回落、行间文字穿模及等高抽屉切换裁剪，并严格隔离生产与离屏测试时钟。
+- **更克制的防风控刷新策略**：打开弹窗不再自动发请求（秒开）；后台静默刷新调整为 **`15分 / 30分 / 60分`**（默认 **15 分**，带 ±8% 随机抖动，旧配置自动迁移）；新增 **90 秒安慰剂手动刷新**（无论上次是手动还是后台自动刷新，90 秒内手动点击播放「加载 → 对勾」动效而不发真实请求；后台静默刷新进行中点击则直接复用该次请求）。
+- **Rust 本地采集与增量缓存提速**：新增 Orca 托管 OpenCode 多库自动探测与 Codex 归档去重 / 计数器重置加固；引入带时区签名原子校验与锁冲突安全旁路的本地 SQLite 增量缓存（`stats-cache.sqlite3`）及 15 分钟回溯夏令时分桶（覆盖 `Australia/Lord_Howe` 等 30 分钟 DST 跃迁），本机热刷新降至 **~74ms**；零用量 Agent 收纳为安静汇总行，修复设置切换时的左上角图标位移。
+- **E2E 与 60fps 录像体系**：扩展至 **73 帧静态截图（`INT-001`..`INT-022`）+ 7 段原生 60fps `.mp4` 录像与 `@2x` 分镜图（`MOT-01`..`MOT-07`）**，固化 Volcengine `ds1214-flash` 三分片蜂群流程至 `AGENTS.md` 与项目 Skill，并通过 `gpt-6.3-astra` 终审。
+
 ## v0.3.2 (2027-01-01)
 
 - **OpenCode 按真实底层提供商拆分**：只读解析 `~/.local/share/opencode/opencode.db`（`session_message`）并结合 `~/.config/opencode/opencode.json`（兼容 `.jsonc`）中的 `provider.<id>.options.baseURL` 自动按域名映射，拆分归属至阿里云百炼（`aliyuncs.com` / `dashscope`）、火山方舟（`volces.com` / `volcengine`）、本地模型（`127.0.0.1` / `localhost` / `::1` / `.local`）等；`Google AI`（`google-ai-plan` / `googleapis.com` / `gemini`）直接并入 `Antigravity`，不再单独拆桶。

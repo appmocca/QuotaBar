@@ -87,6 +87,14 @@ pub struct LocalStats {
     pub today_sessions: usize,
     pub today_agents: Vec<AgentUsageRow>,
     pub days: Vec<DailyUsageBar>,
+    #[serde(default)]
+    pub hours: Vec<DailyUsageBar>,
+    #[serde(default)]
+    pub months: Vec<DailyUsageBar>,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub first_seen_by_agent: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

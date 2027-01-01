@@ -32,6 +32,8 @@ final class StatusBarController: NSObject {
     private var localKeyMonitor: Any?
     private var localeObserver: NSObjectProtocol?
     private var currentHeight: CGFloat = 560
+    private var anchorTopY: CGFloat? = nil
+    private let resizeCoordinator = PanelResizeCoordinator()
     private var isVisible = false
     private var visibilityGeneration: UInt64 = 0
 
@@ -63,6 +65,7 @@ final class StatusBarController: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
+        panel.acceptsMouseMovedEvents = true
 
         let fx = NSVisualEffectView(frame: rect)
         fx.material = .popover
@@ -191,7 +194,6 @@ final class StatusBarController: NSObject {
 
         visibilityGeneration &+= 1
         let gen = visibilityGeneration
-        store.onPopoverOpened()
         uiState.resetTransient()
 
         let btnRectOnScreen = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
@@ -217,7 +219,9 @@ final class StatusBarController: NSObject {
         currentHeight = targetH
 
         var originX = btnRectOnScreen.midX - panelW / 2
-        let originY = btnRectOnScreen.minY - 6 - targetH
+        let topY = btnRectOnScreen.minY - 6
+        anchorTopY = topY
+        let originY = topY - targetH
 
         if let visible = screen?.visibleFrame {
             let minX = visible.minX + 8
@@ -228,6 +232,7 @@ final class StatusBarController: NSObject {
         }
 
         panel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: targetH), display: true)
+        resizeCoordinator.attach(panel: panel, hostingView: hostingView, anchorTopY: topY, maxContentHeight: maxH)
         panel.invalidateShadow()
         panel.ignoresMouseEvents = false
         if !isVisible {
@@ -282,37 +287,17 @@ final class StatusBarController: NSObject {
         })
     }
 
-    /// Top-anchored smooth resize so expanding accordions grow downward away from the menu bar.
+    /// Top-anchored synchronous resize driven 1:1 by `DrawerMotionController` ticks (zero upward bounce).
     private func updatePanelHeight(_ newHeight: CGFloat) {
         let screen = panel.screen ?? NSScreen.main
         let btnRect = statusItem.button.flatMap { btn in
             btn.window?.convertToScreen(btn.convert(btn.bounds, to: nil))
         }
         let maxH = maxAvailableHeight(btnRectOnScreen: btnRect, screen: screen)
-        let clamped = max(300, min(maxH, ceil(newHeight)))
-        guard abs(clamped - currentHeight) >= 1 else { return }
-        currentHeight = clamped
-
-        var frame = panel.frame
-        let topY = frame.maxY
-        frame.size.height = clamped
-        frame.origin.y = topY - clamped
-
-        guard isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            panel.setFrame(frame, display: isVisible)
-            panel.invalidateShadow()
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.21
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
-            panel.animator().setFrame(frame, display: true)
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
-                self?.panel.invalidateShadow()
-            }
-        })
+        resizeCoordinator.maxContentHeight = maxH
+        resizeCoordinator.anchorTopY = anchorTopY ?? panel.frame.maxY
+        resizeCoordinator.applyHeight(newHeight)
+        currentHeight = resizeCoordinator.currentHeight
     }
 
     private func installMonitors() {
@@ -335,26 +320,38 @@ final class StatusBarController: NSObject {
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard let self = self else { return ev }
-            if ev.keyCode == 53 { // Escape: close dropdown -> settings -> historical day selection -> popover
-                if self.uiState.isPinMenuOpen {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        self.uiState.isPinMenuOpen = false
-                    }
-                } else if self.uiState.isSettingsOpen {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        self.uiState.closeSettings()
-                    }
-                } else if self.uiState.selectedDayKey != nil {
-                    withAnimation(.easeOut(duration: 0.13)) {
-                        self.uiState.clearSelectedDay()
-                    }
-                } else {
-                    self.hidePopover(reason: .normal)
-                }
+            if self.handleKeyDown(keyCode: ev.keyCode) {
                 return nil
             }
             return ev
         }
+    }
+
+    /// Production Escape priority chain: dropdown -> settings -> selectedDay -> hidePopover.
+    @discardableResult
+    func handleKeyDown(keyCode: UInt16) -> Bool {
+        Self.handleEscapeChain(keyCode: keyCode, uiState: uiState) { [weak self] in
+            self?.hidePopover(reason: .normal)
+        }
+    }
+
+    @discardableResult
+    static func handleEscapeChain(keyCode: UInt16, uiState: PopoverUIState, onHidePopover: () -> Void) -> Bool {
+        guard keyCode == 53 else { return false }
+        if uiState.isPinMenuOpen {
+            withAnimation(.easeOut(duration: 0.12)) {
+                uiState.isPinMenuOpen = false
+            }
+        } else if uiState.isSettingsOpen {
+            uiState.closeSettings()
+        } else if uiState.selectedDayKey != nil {
+            withAnimation(.easeOut(duration: 0.13)) {
+                uiState.clearSelectedDay()
+            }
+        } else {
+            onHidePopover()
+        }
+        return true
     }
 
     private func removeMonitors() {
@@ -429,91 +426,121 @@ final class StatusBarController: NSObject {
         button.toolTip = summary.tooltip
     }
 
-    private func rebuildContextMenu() {
-        contextMenu.removeAllItems()
+    static func buildContextMenu(
+        store: QuotaStore,
+        updater: AutoUpdater,
+        target: AnyObject? = nil,
+        refreshAction: Selector? = nil,
+        settingsAction: Selector? = nil,
+        updateAction: Selector? = nil,
+        modeAction: Selector? = nil,
+        autostartAction: Selector? = nil,
+        quitAction: Selector? = nil
+    ) -> NSMenu {
+        let menu = NSMenu()
         let mode = store.payload.displayMode
         let lang = store.resolvedLang
 
         let refreshItem = NSMenuItem(
             title: L10n.tr(lang, zh: "立即刷新", en: "Refresh Now"),
-            action: #selector(menuRefresh),
+            action: refreshAction,
             keyEquivalent: "r"
         )
-        refreshItem.target = self
-        contextMenu.addItem(refreshItem)
+        refreshItem.target = target
+        menu.addItem(refreshItem)
 
         let settingsItem = NSMenuItem(
             title: L10n.tr(lang, zh: "偏好设置…", en: "Preferences…"),
-            action: #selector(menuOpenSettings),
+            action: settingsAction,
             keyEquivalent: ","
         )
-        settingsItem.target = self
-        contextMenu.addItem(settingsItem)
+        settingsItem.target = target
+        menu.addItem(settingsItem)
 
         let updateTitle = store.updateNote != nil
             ? (store.updateNote!)
             : L10n.tr(lang, zh: "检查更新（v\(updater.currentVersionString)）", en: "Check for Updates (v\(updater.currentVersionString))")
         let updateItem = NSMenuItem(
             title: updateTitle,
-            action: #selector(menuCheckUpdate),
+            action: updateAction,
             keyEquivalent: ""
         )
-        updateItem.target = self
-        contextMenu.addItem(updateItem)
-        contextMenu.addItem(.separator())
+        updateItem.target = target
+        menu.addItem(updateItem)
+        menu.addItem(.separator())
 
         let autoItem = NSMenuItem(
             title: L10n.tr(lang, zh: "顶栏 · 自动（最紧迫）", en: "Menu Bar · Auto (Most Urgent)"),
-            action: #selector(menuSetMode(_:)),
+            action: modeAction,
             keyEquivalent: ""
         )
-        autoItem.target = self
+        autoItem.target = target
         autoItem.representedObject = "auto"
         autoItem.state = (mode == "auto") ? .on : .off
-        contextMenu.addItem(autoItem)
+        menu.addItem(autoItem)
 
         let iconItem = NSMenuItem(
             title: L10n.tr(lang, zh: "顶栏 · 仅图标", en: "Menu Bar · Icon Only"),
-            action: #selector(menuSetMode(_:)),
+            action: modeAction,
             keyEquivalent: ""
         )
-        iconItem.target = self
+        iconItem.target = target
         iconItem.representedObject = "icon_only"
         iconItem.state = (mode == "icon_only") ? .on : .off
-        contextMenu.addItem(iconItem)
+        menu.addItem(iconItem)
 
         let availablePins = store.orderedCatalogQuotas.filter { !$0.isHidden }
         if !availablePins.isEmpty {
-            contextMenu.addItem(.separator())
+            menu.addItem(.separator())
             for item in availablePins {
                 let key = "pin:\(item.id)"
                 let prefix = L10n.tr(lang, zh: "常驻 · ", en: "Pin · ")
-                let mi = NSMenuItem(title: "\(prefix)\(item.label)", action: #selector(menuSetMode(_:)), keyEquivalent: "")
-                mi.target = self
+                let mi = NSMenuItem(title: "\(prefix)\(item.label)", action: modeAction, keyEquivalent: "")
+                mi.target = target
                 mi.representedObject = key
                 mi.state = (mode == key) ? .on : .off
-                contextMenu.addItem(mi)
+                menu.addItem(mi)
             }
         }
 
-        contextMenu.addItem(.separator())
+        menu.addItem(.separator())
 
         let autoStart = NSMenuItem(
             title: L10n.tr(lang, zh: "开机自动启动", en: "Launch at Login"),
-            action: #selector(menuToggleAutostart),
+            action: autostartAction,
             keyEquivalent: ""
         )
-        autoStart.target = self
+        autoStart.target = target
         autoStart.state = store.isAutostartEnabled ? .on : .off
-        contextMenu.addItem(autoStart)
+        menu.addItem(autoStart)
 
         let quitItem = NSMenuItem(
             title: L10n.tr(lang, zh: "退出 QuotaBar", en: "Quit QuotaBar"),
-            action: #selector(menuQuit),
+            action: quitAction,
             keyEquivalent: "q"
         )
-        quitItem.target = self
-        contextMenu.addItem(quitItem)
+        quitItem.target = target
+        menu.addItem(quitItem)
+        return menu
+    }
+
+    private func rebuildContextMenu() {
+        contextMenu.removeAllItems()
+        let built = Self.buildContextMenu(
+            store: store,
+            updater: updater,
+            target: self,
+            refreshAction: #selector(menuRefresh),
+            settingsAction: #selector(menuOpenSettings),
+            updateAction: #selector(menuCheckUpdate),
+            modeAction: #selector(menuSetMode(_:)),
+            autostartAction: #selector(menuToggleAutostart),
+            quitAction: #selector(menuQuit)
+        )
+        for item in built.items {
+            built.removeItem(item)
+            contextMenu.addItem(item)
+        }
     }
 
     @objc private func menuRefresh() {

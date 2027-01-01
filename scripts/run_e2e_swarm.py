@@ -80,7 +80,7 @@ def run_shard_worker(shard: int, app_bin: Path, out_dir: Path, env: dict[str, st
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=240,
             )
             worker_report = (proc.stdout or "").strip()[-1200:]
             if proc.returncode != 0 or not manifest_path.is_file():
@@ -99,7 +99,7 @@ def run_shard_worker(shard: int, app_bin: Path, out_dir: Path, env: dict[str, st
             check=False,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=180,
         )
 
     if not manifest_path.is_file():
@@ -120,6 +120,23 @@ def run_shard_worker(shard: int, app_bin: Path, out_dir: Path, env: dict[str, st
         fp = shard_out / frame["file"]
         if not fp.is_file() or fp.stat().st_size < 5000:
             missing_pngs.append(frame["file"])
+
+    # Verify every motion case has valid H.264 MP4, contact-sheet filmstrip PNG, and JSON telemetry.
+    motion_cases = manifest.get("motionCases", [])
+    missing_motion = []
+    motion_failed = []
+    max_brand_drift_px = 0
+    max_overlap_pt = 0.0
+    for mc in motion_cases:
+        if not mc.get("passed", False):
+            motion_failed.append(mc.get("id", "?"))
+        max_brand_drift_px = max(max_brand_drift_px, int(mc.get("maxBrandDriftPx", 0)))
+        max_overlap_pt = max(max_overlap_pt, float(mc.get("maxOverlapPt", 0.0)))
+        for key, min_sz in (("videoFile", 5000), ("filmstripFile", 10000), ("jsonFile", 100)):
+            rel = mc.get(key, "")
+            fp = shard_out / rel
+            if not rel or not fp.is_file() or fp.stat().st_size < min_sz:
+                missing_motion.append(f"{mc.get('id', '?')}:{key}")
 
     # If fallback driver was used and arkcli is present, ask ds-1214 to audit the manifest.
     if "arkcli" in driver and shutil.which("arkcli", path=env["PATH"]):
@@ -145,7 +162,9 @@ def run_shard_worker(shard: int, app_bin: Path, out_dir: Path, env: dict[str, st
         except Exception as exc:
             worker_report = f"arkcli audit warning: {exc}"
 
-    ok = manifest.get("failedCases", 1) == 0 and not missing_pngs
+    missing_targets = manifest.get("missingTargets", [])
+    motion_ok = not motion_failed and not missing_motion
+    ok = manifest.get("failedCases", 1) == 0 and not missing_pngs and not missing_targets and motion_ok
     return {
         "shard": shard,
         "driver": driver,
@@ -154,7 +173,15 @@ def run_shard_worker(shard: int, app_bin: Path, out_dir: Path, env: dict[str, st
         "totalCases": manifest.get("totalCases", 0),
         "passedCases": manifest.get("passedCases", 0),
         "failedCases": manifest.get("failedCases", 0),
+        "motionCount": len(motion_cases),
+        "motionPassed": motion_ok,
+        "motionFailed": motion_failed,
+        "missingMotionArtifacts": missing_motion,
+        "maxBrandDriftPx": max_brand_drift_px,
+        "maxOverlapPt": round(max_overlap_pt, 2),
         "missingPngs": missing_pngs,
+        "missingTargets": missing_targets,
+        "coveredTargetsCount": len(manifest.get("coveredTargets", [])),
         "manifestPath": str(manifest_path),
         "workerReport": worker_report,
     }
@@ -201,6 +228,12 @@ def main() -> int:
         "totalFrames": sum(r.get("totalCases", 0) for r in results),
         "passedFrames": sum(r.get("passedCases", 0) for r in results),
         "failedFrames": sum(r.get("failedCases", 0) for r in results),
+        "motionCount": sum(r.get("motionCount", 0) for r in results),
+        "motionPassed": all(r.get("motionPassed", True) for r in results),
+        "missingMotionArtifacts": [a for r in results for a in r.get("missingMotionArtifacts", [])],
+        "maxBrandDriftPx": max((r.get("maxBrandDriftPx", 0) for r in results), default=0),
+        "maxOverlapPt": round(max((r.get("maxOverlapPt", 0.0) for r in results), default=0.0), 2),
+        "missingTargets": sorted({t for r in results for t in r.get("missingTargets", [])}),
         "shards": results,
     }
     summary_path = out_dir / "summary.json"
